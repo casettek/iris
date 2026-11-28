@@ -138,16 +138,22 @@ risc0-zkvm={{path={:?}}}
     fs::write(
         &manifest,
         format!(
-            "[pipeline]\nname=\"fixture\"\n[[pipeline.stage]]\nname=\"{stage}\"\nproject={:?}\n",
+            "[pipeline]\nname=\"fixture\"\nresult=\"{stage}\"\n[[pipeline.stage]]\nname=\"{stage}\"\nproject={:?}\n",
             project
         ),
+    )
+    .unwrap();
+    // The stage takes nothing from the run, so its inputs file gives nothing.
+    fs::write(
+        procedure_definition::pipeline_manifest::inputs_path(&manifest),
+        "",
     )
     .unwrap();
     let prepared = dir.join("prepared.json");
     write_json(&prepared,&json!({"version":procedure_definition::PREPARED_RUN_VERSION,"procedure_kind":"verify-single","specification_path":dir.join("specification.toml"),"raw_prompt":true,
         "inferences":[{"model_manifest_path":model,"model_id":"",
         "model_manifest_sha256":file_sha256(&model).unwrap(),"prompt":{"resolved_prompt":"","rendered_prompt":"","initial_pieces":[],"eos_token_ids":[]}}],
-        "max_new_tokens":1,"run_manifest_path":manifest,"run_manifest_sha256":file_sha256(&manifest).unwrap()})).unwrap();
+        "max_new_tokens":1,"run_manifest_path":manifest,"run_manifest_sha256":procedure_definition::pipeline_manifest::run_pipeline_files_sha256(&manifest).unwrap()})).unwrap();
     let checkpoints = dir.join("checkpoint_list.json");
     write_json(&checkpoints, &json!([checkpoint])).unwrap();
     let claim = dir.join("claim.json");

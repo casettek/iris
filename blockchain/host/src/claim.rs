@@ -18,7 +18,7 @@ use procedure_definition::{
 use procedure_prepare::pipeline_run::Frozen;
 pub use procedure_prepare::pipeline_run::{
     render_pipeline, render_ranged_manifest, without_source_stage, FrozenSource, InferenceFiles,
-    PreparedPipelineRun, RunExternal,
+    PreparedPipelineRun, RenderedPipeline,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -885,86 +885,77 @@ mod tests {
         );
         assert_eq!(prepared.claimed_token_ids, ids[0]);
 
-        let manifest: toml::Value =
-            toml::from_str(&fs::read_to_string(&prepared.manifest_path).unwrap()).unwrap();
-        let pipeline = &manifest["pipeline"];
+        use procedure_definition::pipeline_manifest::{
+            lens, read_inputs, ManifestInput, PipelineManifest,
+        };
+        let text = fs::read_to_string(&prepared.manifest_path).unwrap();
+        let manifest = PipelineManifest::parse(&text).unwrap();
+        let values = read_inputs(&prepared.manifest_path).unwrap();
         // Each inference has its own run files, in a directory of its own.
         for (label, claimed_ranges) in [("m0", 1), ("m1", 2)] {
-            let claimed = &pipeline["input"][format!("{label}_claimed_ids").as_str()];
-            assert_eq!(
-                claimed["commitments"].as_array().unwrap().len(),
-                claimed_ranges
-            );
-            let path = claimed["path"].as_str().unwrap();
+            let claimed = &values[&format!("{label}_claimed_ids")];
+            assert_eq!(claimed.len(), claimed_ranges);
+            let path = &claimed[0].path;
             assert!(
-                path.ends_with(&format!("prompt/{label}/claimed_{{k}}.rastered")),
+                path.ends_with(&format!("prompt/{label}/claimed_0.rastered")),
                 "{path}"
             );
             for input in ["prompt_text", "prompt_marks"] {
-                let input = &pipeline["input"][format!("{label}_{input}").as_str()];
-                assert_eq!(input["commitments"].as_array().unwrap().len(), 1);
+                assert_eq!(values[&format!("{label}_{input}")].len(), 1);
             }
         }
-        let stages = pipeline["stage"].as_array().unwrap();
+        let stages = manifest.expand(&lens(&values)).unwrap();
         let stage = |name: &str| {
             stages
                 .iter()
-                .find(|stage| stage["name"].as_str() == Some(name))
+                .find(|stage| stage.name == name)
                 .unwrap_or_else(|| panic!("the pipeline has no stage `{name}`"))
+        };
+        let given = |label: &str, input: &str| ManifestInput::Input {
+            input: format!("{label}_{input}"),
+            index: 0,
         };
         // A text taken as given: no source stage, and each first bind is given
         // the constant of its own model.
-        assert!(stages
-            .iter()
-            .all(|stage| stage["name"].as_str() != Some("source")));
-        let config = |label: &str| {
-            stage(&format!("{label}_prompt_bind_p0"))["inputs"]["config"]["external"]["commitment"]
-                .as_str()
-                .unwrap()
-                .to_string()
-        };
+        assert!(stages.iter().all(|stage| stage.name != "source"));
         for label in ["m0", "m1"] {
             let bind = stage(&format!("{label}_prompt_bind_p0"));
+            assert_eq!(bind.inputs["source"], given(label, "prompt_bind_no_source"));
             assert_eq!(
-                bind["inputs"]["source"]["external"]["commitment"].as_str(),
-                Some("n0")
+                values[&format!("{label}_prompt_bind_no_source")][0].commitment,
+                "n0"
             );
-            assert_eq!(
-                bind["inputs"]["text"]["input"].as_str(),
-                Some(format!("{label}_prompt_text_0").as_str())
-            );
+            assert_eq!(bind.inputs["text"], given(label, "prompt_text"));
+            assert_eq!(bind.inputs["config"], given(label, "config"));
         }
         // Each bind is given its own model's procedure.
-        assert_ne!(config("m0"), config("m1"));
-        // The result stage reads each inference's last check.
+        assert_ne!(
+            values["m0_config"][0].commitment,
+            values["m1_config"][0].commitment
+        );
+        // The result stage reads each inference's last check, whichever it
+        // is: the second inference has two claimed ranges.
         let result = stage("result");
-        assert!(result["project"]
-            .as_str()
-            .unwrap()
-            .ends_with("raster-stages/consensus-result"));
+        assert!(result.project.ends_with("raster-stages/consensus-result"));
         assert_eq!(
-            result["inputs"]["first"]["from"].as_str(),
-            Some("m0_check_c0")
+            result.inputs["first"],
+            ManifestInput::From("m0_check_c0".to_string())
         );
         assert_eq!(
-            result["inputs"]["second"]["from"].as_str(),
-            Some("m1_check_c1")
+            result.inputs["second"],
+            ManifestInput::From("m1_check_c1".to_string())
         );
-        assert!(result["inputs"]["forms"]["external"]["commitment"].is_str());
-        // The repeat of the checks after the first runs for the second
-        // inference only.
-        let repeats = pipeline["repeat"].as_array().unwrap();
-        let count = |name: &str| {
-            repeats
-                .iter()
-                .find(|repeat| repeat["name"].as_str() == Some(name))
-                .and_then(|repeat| repeat["count"].as_integer())
-        };
-        assert_eq!(count("m0_claimed"), Some(0));
-        assert_eq!(count("m1_claimed"), Some(1));
-        assert!(!fs::read_to_string(&prepared.manifest_path)
-            .unwrap()
-            .contains('@'));
+        assert_eq!(
+            result.inputs["forms"],
+            ManifestInput::Input {
+                input: "result_forms".to_string(),
+                index: 0
+            }
+        );
+        assert!(stages.iter().all(|stage| stage.name != "m0_check_c1"));
+        // Nothing of the run is in the manifest.
+        assert!(!text.contains("[input."));
+        assert!(!text.contains("prompt/m0"));
 
         // Ids given on the command line are one inference's, and a claim
         // holds the ids of each.
@@ -994,122 +985,143 @@ mod tests {
     }
 
     #[test]
-    fn ranged_manifest_fills_counts_inputs_and_last_prompt_range() {
+    fn a_run_gives_its_pipeline_inputs_and_changes_nothing_of_the_manifest() {
+        use procedure_definition::pipeline_manifest::{
+            lens, parse_inputs, ManifestInput, PipelineManifest,
+        };
         let template = r#"[pipeline]
 name = "iwebs"
+version = "0.1.0"
+result = "result"
 
-[pipeline.input.prompt_marks]
-index = "j"
-path = "/repo/target/iwebs/run-prompt-placeholder/marks_{j}.rastered"
-index_path = "/repo/target/iwebs/run-prompt-placeholder/marks_{j}.rindex"
-commitments = []
+[pipeline.input.source_signer]
+
+[pipeline.input.source_recipe]
+
+[pipeline.input.source_documents]
+
+[pipeline.input.layer]
+len = 4
 
 [pipeline.input.prompt_text]
-index = "j"
-path = "/repo/target/iwebs/run-prompt-placeholder/text_{j}.rastered"
-index_path = "/repo/target/iwebs/run-prompt-placeholder/text_{j}.rindex"
-commitments = []
+max_len = 8
+
+[pipeline.input.prompt_marks]
+max_len = 8
 
 [pipeline.input.claimed_ids]
-index = "k"
-path = "/repo/target/iwebs/run-prompt-placeholder/claimed_{k}.rastered"
-index_path = "/repo/target/iwebs/run-prompt-placeholder/claimed_{k}.rindex"
-commitments = []
+max_len = 8
+
+[pipeline.input.config]
+
+[pipeline.input.schedule]
+
+[pipeline.input.text_digest]
+
+[pipeline.input.no_source]
+
+[pipeline.input.empty_prompt]
+
+[pipeline.input.result_forms]
 
 [[pipeline.stage]]
 name = "source"
-inputs.signer = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/source_signer.rastered", index_path = "/repo/target/iwebs/run-prompt-placeholder/source_signer.rindex", commitment = "0" } }
-inputs.recipe = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/source_recipe.rastered", index_path = "/repo/target/iwebs/run-prompt-placeholder/source_recipe.rindex", commitment = "0" } }
-inputs.documents = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/source_documents.rastered", index_path = "/repo/target/iwebs/run-prompt-placeholder/source_documents.rindex", commitment = "0" } }
+project = "raster-stages/prompt-source"
+inputs.signer = { input = "source_signer" }
+inputs.recipe = { input = "source_recipe" }
+inputs.documents = { input = "source_documents" }
 
 [[pipeline.stage]]
 name = "prompt_bind_p0"
-inputs.text = { input = "prompt_text_0" }
-inputs.config = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/config.rastered", index_path = "/repo/target/iwebs/run-prompt-placeholder/config.rindex", commitment = "0" } }
-inputs.schedule = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/schedule.rastered", index_path = "/repo/target/iwebs/run-prompt-placeholder/schedule.rindex", commitment = "0" } }
-inputs.text_digest = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/text_digest.rastered", index_path = "/repo/target/iwebs/run-prompt-placeholder/text_digest.rindex", commitment = "0" } }
+project = "raster-stages/prompt-bind"
+inputs.text = { input = "prompt_text", index = "0" }
+inputs.marks = { input = "prompt_marks", index = "0" }
+inputs.config = { input = "config" }
+inputs.schedule = { input = "schedule" }
+inputs.text_digest = { input = "text_digest" }
 inputs.source = { from = "source" }
-inputs.previous = { external = { path = "/repo/model/empty_prompt.rastered", index_path = "/repo/model/empty_prompt.rindex", commitment = "e0" } }
-
-[[pipeline.stage]]
-name = "prompt_check_p0"
-inputs.bound = { from = "prompt_bind_p0" }
-inputs.previous = { external = { path = "/repo/model/empty_prompt.rastered", index_path = "/repo/model/empty_prompt.rindex", commitment = "e0" } }
-inputs.marks = { input = "prompt_marks_0" }
+inputs.previous = { input = "empty_prompt" }
 
 [[pipeline.repeat]]
 name = "prompt"
 index = "j"
 start = 1
-count = 0
+count = { len = "prompt_text" }
 
   [[pipeline.repeat.stage]]
 name = "prompt_bind_p{j}"
-inputs.text = { input = "prompt_text_{j}" }
-inputs.config = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/config.rastered", index_path = "/repo/target/iwebs/run-prompt-placeholder/config.rindex", commitment = "0" } }
-inputs.schedule = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/schedule.rastered", index_path = "/repo/target/iwebs/run-prompt-placeholder/schedule.rindex", commitment = "0" } }
-inputs.text_digest = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/text_digest.rastered", index_path = "/repo/target/iwebs/run-prompt-placeholder/text_digest.rindex", commitment = "0" } }
-inputs.source = { external = { path = "/repo/model/prompt-bind/no_source.rastered", index_path = "/repo/model/prompt-bind/no_source.rindex", commitment = "n0" } }
+project = "raster-stages/prompt-bind"
+inputs.text = { input = "prompt_text", index = "{j}" }
+inputs.marks = { input = "prompt_marks", index = "{j}" }
+inputs.config = { input = "config" }
+inputs.schedule = { input = "schedule" }
+inputs.text_digest = { input = "text_digest" }
+inputs.source = { input = "no_source" }
 inputs.previous = { from = "prompt_bind_p{j-1}", first = "prompt_bind_p0" }
-
-  [[pipeline.repeat.stage]]
-name = "prompt_check_p{j}"
-inputs.bound = { from = "prompt_bind_p{j}" }
-inputs.previous = { from = "prompt_check_p{j-1}", first = "prompt_check_p0" }
-inputs.marks = { input = "prompt_marks_{j}" }
 
 [[pipeline.repeat]]
 name = "claimed_embed"
 index = "k"
-count = 0
+count = { len = "claimed_ids" }
 
   [[pipeline.repeat.stage]]
 name = "embed_c{k}"
-inputs.previous = { from = "embed_c{k-1}", first = "embed_p@LAST_PROMPT_RANGE@" }
+project = "raster-stages/input-embedding"
+inputs.claimed = { input = "claimed_ids", index = "{k}" }
+inputs.previous = { from = "embed_c{k-1}", first = "prompt_bind_p{last(prompt_text)}" }
 
 [[pipeline.repeat]]
 name = "layers"
 index = "l"
-start = 0
 count = 4
-
-  [[pipeline.repeat.stage]]
-name = "aux_p{j}_l{l}"
-index = "j"
-count = 0
-
-  [[pipeline.repeat.stage]]
-name = "aux_c{k}_l{l}"
-index = "k"
-count = 0
-
-  [[pipeline.repeat.stage]]
-name = "range_p0_l{l}"
-
-  [[pipeline.repeat.stage]]
-name = "range_p{j}_l{l}"
-index = "j"
-start = 1
-count = 0
 
   [[pipeline.repeat.stage]]
 name = "range_c{k}_l{l}"
 index = "k"
-count = 0
+count = { len = "claimed_ids" }
+project = "raster-stages/prefill-range"
+inputs.activations = { from = "range_c{k}_l{l-1}", first = "embed_c{k}" }
+inputs.layer = { input = "layer", index = "{l}" }
 
 [[pipeline.stage]]
 name = "check_c0"
+project = "raster-stages/sequence-check"
+inputs.activations = { from = "range_c0_l3" }
 
 [[pipeline.repeat]]
 name = "claimed"
 index = "k"
 start = 1
-count = 0
+count = { len = "claimed_ids" }
+
+  [[pipeline.repeat.stage]]
+name = "check_c{k}"
+project = "raster-stages/sequence-check"
+inputs.activations = { from = "range_c{k}_l3" }
+inputs.prior = { from = "check_c{k-1}", first = "check_c0" }
 
 [[pipeline.stage]]
 name = "result"
-inputs.check = { from = "check_c@LAST_CLAIMED_RANGE@" }
-inputs.forms = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/result_forms.rastered", index_path = "/repo/target/iwebs/run-prompt-placeholder/result_forms.rindex", commitment = "0" } }
+project = "raster-stages/claim-result"
+inputs.check = { from = "check_c{last(claimed_ids)}" }
+inputs.forms = { input = "result_forms" }
+
+[input.no_source]
+path = "model/no_source.rastered"
+index_path = "model/no_source.rindex"
+commitment = "n0"
+
+[input.empty_prompt]
+path = "model/empty_prompt.rastered"
+index_path = "model/empty_prompt.rindex"
+commitment = "e0"
+
+[input.layer]
+index = "l"
+path = "model/layer{l}.rastered"
+index_path = "model/layer{l}.rindex"
+len = 4
+commitments = ["l0", "l1", "l2", "l3"]
 "#;
         let file = |name: &str, commitment: &str| procedure_prepare::RunFile {
             path: PathBuf::from(format!("/tmp/run/prompt/{name}.rastered")),
@@ -1145,71 +1157,100 @@ inputs.forms = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/
                 claimed,
             )
         };
-        let manifest = render(template, &claimed).unwrap();
-        let parsed: toml::Value = toml::from_str(&manifest).unwrap();
-        let inputs = &parsed["pipeline"]["input"];
-        assert_eq!(
-            inputs["prompt_marks"]["path"].as_str(),
-            Some("/tmp/run/prompt/marks_{j}.rastered")
-        );
-        assert_eq!(
-            inputs["claimed_ids"]["index_path"].as_str(),
-            Some("/tmp/run/prompt/claimed_{k}.rindex")
-        );
-        assert_eq!(
-            inputs["prompt_marks"]["commitments"],
-            toml::Value::try_from(["a0", "a1", "a2"]).unwrap()
-        );
-        assert_eq!(
-            inputs["claimed_ids"]["commitments"],
-            toml::Value::try_from(["c0"]).unwrap()
-        );
-        let repeats = parsed["pipeline"]["repeat"].as_array().unwrap();
-        let count = |value: &toml::Value| value.get("count").and_then(toml::Value::as_integer);
-        // Range 0 of the prompt is plain stages, so the repeat runs twice.
-        assert_eq!(count(&repeats[0]), Some(2));
-        assert_eq!(count(&repeats[1]), Some(1));
-        // The layer block keeps its count; its fans run once per range,
-        // and the prompt ranges' layer fan once per range after the first.
-        assert_eq!(count(&repeats[2]), Some(4));
-        let fans = repeats[2]["stage"].as_array().unwrap();
-        assert_eq!(count(&fans[0]), Some(3));
-        assert_eq!(count(&fans[1]), Some(1));
-        assert_eq!(count(&fans[2]), None);
-        assert_eq!(count(&fans[3]), Some(2));
-        assert_eq!(count(&fans[4]), Some(1));
-        // One claimed range: its check is the plain stage and the repeat
-        // of the checks after it does not run.
-        assert_eq!(count(&repeats[3]), Some(0));
-        // Both bind entries are given the run's statements.
-        for commitment in ["g0", "s0", "m0"] {
-            assert_eq!(
-                manifest
-                    .matches(&format!(r#"commitment = "{commitment}""#))
-                    .count(),
-                2
-            );
+        let rendered = render(template, &claimed).unwrap();
+        // The manifest holds no value and nothing of the run: another run's
+        // is the same text.
+        assert!(!rendered.manifest.contains("[input."));
+        assert!(!rendered.manifest.contains("/tmp/run"));
+        let two = [file("claimed_0", "c0"), file("claimed_1", "c1")];
+        let longer = render(template, &two).unwrap();
+        assert_eq!(rendered.manifest, longer.manifest);
+        assert_ne!(rendered.inputs, longer.inputs);
+        assert_ne!(rendered.sha256(), longer.sha256());
+
+        // The inputs file gives every declared input: the run's, and the
+        // import's.
+        let values = parse_inputs(&rendered.inputs).unwrap();
+        let commitments = |name: &str| -> Vec<&str> {
+            values[name]
+                .iter()
+                .map(|value| value.commitment.as_str())
+                .collect()
+        };
+        assert_eq!(commitments("prompt_text"), ["t0", "t1", "t2"]);
+        assert_eq!(commitments("prompt_marks"), ["a0", "a1", "a2"]);
+        assert_eq!(commitments("claimed_ids"), ["c0"]);
+        for (name, commitment) in [
+            ("config", "g0"),
+            ("schedule", "s0"),
+            ("text_digest", "m0"),
+            ("result_forms", "f0"),
+            ("no_source", "n0"),
+        ] {
+            assert_eq!(commitments(name), [commitment]);
         }
-        assert!(manifest.contains(r#"first = "embed_p2""#));
+        assert_eq!(commitments("layer"), ["l0", "l1", "l2", "l3"]);
         assert_eq!(
-            inputs["prompt_text"]["path"].as_str(),
-            Some("/tmp/run/prompt/text_{j}.rastered")
+            values["prompt_marks"][1].path,
+            "/tmp/run/prompt/marks_1.rastered"
         );
         assert_eq!(
-            inputs["prompt_text"]["commitments"],
-            toml::Value::try_from(["t0", "t1", "t2"]).unwrap()
+            values["claimed_ids"][0].index_path.as_deref(),
+            Some("/tmp/run/prompt/claimed_0.rindex")
         );
-        assert!(manifest.contains(r#"commitment = "g0""#));
-        assert!(manifest.contains(r#"commitment = "s0""#));
-        assert!(manifest.contains(r#"commitment = "m0""#));
+        // A path the import wrote relative to its template is the run's
+        // absolute one.
+        assert_eq!(
+            values["no_source"][0].path,
+            "/repo/model/no_source.rastered"
+        );
+
+        // The counts and the last ranges are read from the run's inputs.
+        let manifest = PipelineManifest::parse(&rendered.manifest).unwrap();
+        let stages = manifest.expand(&lens(&values)).unwrap();
+        let at = |name: &str| {
+            stages
+                .iter()
+                .find(|stage| stage.name == name)
+                .unwrap_or_else(|| panic!("no stage {name}"))
+        };
+        let names: Vec<&str> = stages.iter().map(|stage| stage.name.as_str()).collect();
+        assert_eq!(
+            names[..4],
+            [
+                "prompt_bind_p0",
+                "prompt_bind_p1",
+                "prompt_bind_p2",
+                "embed_c0"
+            ]
+        );
+        assert_eq!(stages.len(), 3 + 1 + 4 + 1 + 1);
+        assert_eq!(
+            at("embed_c0").inputs["previous"],
+            ManifestInput::From("prompt_bind_p2".to_string())
+        );
         // The result stage reads the last check and the run's forms.
-        assert!(manifest.contains(r#"inputs.check = { from = "check_c0" }"#));
-        assert!(manifest.contains(r#"commitment = "f0""#));
-        // A run without a source: no source stage, and the first bind is given
-        // the constant.
-        assert!(!manifest.contains(r#"name = "source""#));
-        assert!(!manifest.contains(r#"from = "source""#));
-        assert_eq!(manifest.matches(r#"commitment = "n0""#).count(), 2);
+        assert_eq!(
+            at("result").inputs["check"],
+            ManifestInput::From("check_c0".to_string())
+        );
+        let longer_values = parse_inputs(&longer.inputs).unwrap();
+        let longer_stages = manifest.expand(&lens(&longer_values)).unwrap();
+        assert_eq!(longer_stages.len(), stages.len() + 1 + 4 + 1);
+        assert_eq!(
+            longer_stages.last().unwrap().inputs["check"],
+            ManifestInput::From("check_c1".to_string())
+        );
+        // A run without a source: no source stage, nothing declared for one,
+        // and the first bind is given the constant.
+        assert!(!rendered.manifest.contains(r#"name = "source""#));
+        assert!(!rendered.manifest.contains(r#"from = "source""#));
+        assert!(!manifest.inputs.contains_key("source_signer"));
+        let constant = ManifestInput::Input {
+            input: "no_source".to_string(),
+            index: 0,
+        };
+        assert_eq!(at("prompt_bind_p0").inputs["source"], constant);
 
         let run_file = |name: &str, commitment: &str| procedure_definition::RunFileRef {
             path: PathBuf::from(format!("/tmp/run/prompt/{name}.rastered")),
@@ -1234,12 +1275,18 @@ inputs.forms = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/
             &claimed,
         )
         .unwrap();
-        assert!(sourced.contains(r#"name = "source""#));
-        assert!(sourced.contains(r#"inputs.source = { from = "source" }"#));
-        for commitment in ["k0", "r0", "d0"] {
-            assert!(sourced.contains(&format!(r#"commitment = "{commitment}""#)));
+        assert!(sourced.manifest.contains(r#"name = "source""#));
+        assert!(sourced
+            .manifest
+            .contains(r#"inputs.source = { from = "source" }"#));
+        let sourced_values = parse_inputs(&sourced.inputs).unwrap();
+        for (name, commitment) in [
+            ("source_signer", "k0"),
+            ("source_recipe", "r0"),
+            ("source_documents", "d0"),
+        ] {
+            assert_eq!(sourced_values[name][0].commitment, commitment);
         }
-        assert_eq!(sourced.matches(r#"commitment = "n0""#).count(), 1);
         // Each range needs its own slice of the text.
         assert!(render_ranged_manifest(
             template,
@@ -1254,9 +1301,9 @@ inputs.forms = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/
             &claimed,
         )
         .is_err());
-        assert!(!manifest.contains("run-prompt-placeholder"));
         assert!(render(template, &[]).is_err());
-        // A template for the removed cut-and-merge stages is not this pipeline's.
+        // A template that asks for what this run does not write, or does not
+        // ask for what it does, is not this pipeline's.
         let cuts = template.replace("prompt_marks", "prompt_cuts");
         assert!(render(&cuts, &claimed).is_err());
     }

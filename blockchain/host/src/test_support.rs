@@ -16,58 +16,62 @@ pub fn model_fixture(base: &Path, name: &str) -> PathBuf {
         r#"{"model":{"type":"BPE","vocab":{"h":0},"merges":[]}}"#,
     )
     .unwrap();
-    fs::write(dir.join("Raster.toml"), format!(r#"[pipeline]
+    fs::write(
+        dir.join("Raster.toml"),
+        format!(
+            r#"[pipeline]
 name = "{name}"
 
 [pipeline.input.prompt_marks]
-index = "j"
-path = "target/iwebs/run-prompt-placeholder/marks_{{j}}.rastered"
-index_path = "target/iwebs/run-prompt-placeholder/marks_{{j}}.rindex"
-commitments = []
+max_len = 64
 
 [pipeline.input.prompt_text]
-index = "j"
-path = "target/iwebs/run-prompt-placeholder/text_{{j}}.rastered"
-index_path = "target/iwebs/run-prompt-placeholder/text_{{j}}.rindex"
-commitments = []
+max_len = 64
 
 [pipeline.input.claimed_ids]
-index = "k"
-path = "target/iwebs/run-prompt-placeholder/claimed_{{k}}.rastered"
-index_path = "target/iwebs/run-prompt-placeholder/claimed_{{k}}.rindex"
-commitments = []
+max_len = 64
+
+[pipeline.input.config]
+
+[pipeline.input.schedule]
+
+[pipeline.input.text_digest]
+
+[pipeline.input.prompt_bind_no_source]
+
+[pipeline.input.prompt_bind_empty_prompt]
 
 [[pipeline.stage]]
 name = "prompt_bind_p0"
 project = "raster-stages/prompt-bind"
-inputs.text = {{ input = "prompt_text_0" }}
-inputs.config = {{ external = {{ path = "target/iwebs/run-prompt-placeholder/config.rastered", index_path = "target/iwebs/run-prompt-placeholder/config.rindex", commitment = "0" }} }}
-inputs.schedule = {{ external = {{ path = "target/iwebs/run-prompt-placeholder/schedule.rastered", index_path = "target/iwebs/run-prompt-placeholder/schedule.rindex", commitment = "0" }} }}
-inputs.text_digest = {{ external = {{ path = "target/iwebs/run-prompt-placeholder/text_digest.rastered", index_path = "target/iwebs/run-prompt-placeholder/text_digest.rindex", commitment = "0" }} }}
-inputs.source = {{ external = {{ path = "model/prompt-bind/no_source.rastered", index_path = "model/prompt-bind/no_source.rindex", commitment = "n0" }} }}
-inputs.previous = {{ external = {{ path = "empty_prompt.rastered", index_path = "empty_prompt.rindex", commitment = "0" }} }}
+inputs.text = {{ input = "prompt_text", index = "0" }}
+inputs.config = {{ input = "config" }}
+inputs.schedule = {{ input = "schedule" }}
+inputs.text_digest = {{ input = "text_digest" }}
+inputs.source = {{ input = "prompt_bind_no_source" }}
+inputs.previous = {{ input = "prompt_bind_empty_prompt" }}
 
 [[pipeline.stage]]
 name = "prompt_check_p0"
 project = "raster-stages/prompt-check"
 inputs.bound = {{ from = "prompt_bind_p0" }}
-inputs.previous = {{ external = {{ path = "empty_prompt.rastered", index_path = "empty_prompt.rindex", commitment = "0" }} }}
-inputs.marks = {{ input = "prompt_marks_0" }}
+inputs.previous = {{ input = "prompt_bind_empty_prompt" }}
+inputs.marks = {{ input = "prompt_marks", index = "0" }}
 
 [[pipeline.repeat]]
 name = "prompt"
 index = "j"
 start = 1
-count = 0
+count = {{ len = "prompt_text" }}
 
   [[pipeline.repeat.stage]]
 name = "prompt_bind_p{{j}}"
 project = "raster-stages/prompt-bind"
-inputs.text = {{ input = "prompt_text_{{j}}" }}
-inputs.config = {{ external = {{ path = "target/iwebs/run-prompt-placeholder/config.rastered", index_path = "target/iwebs/run-prompt-placeholder/config.rindex", commitment = "0" }} }}
-inputs.schedule = {{ external = {{ path = "target/iwebs/run-prompt-placeholder/schedule.rastered", index_path = "target/iwebs/run-prompt-placeholder/schedule.rindex", commitment = "0" }} }}
-inputs.text_digest = {{ external = {{ path = "target/iwebs/run-prompt-placeholder/text_digest.rastered", index_path = "target/iwebs/run-prompt-placeholder/text_digest.rindex", commitment = "0" }} }}
-inputs.source = {{ external = {{ path = "model/prompt-bind/no_source.rastered", index_path = "model/prompt-bind/no_source.rindex", commitment = "n0" }} }}
+inputs.text = {{ input = "prompt_text", index = "{{j}}" }}
+inputs.config = {{ input = "config" }}
+inputs.schedule = {{ input = "schedule" }}
+inputs.text_digest = {{ input = "text_digest" }}
+inputs.source = {{ input = "prompt_bind_no_source" }}
 inputs.previous = {{ from = "prompt_bind_p{{j-1}}", first = "prompt_bind_p0" }}
 
   [[pipeline.repeat.stage]]
@@ -75,12 +79,17 @@ name = "prompt_check_p{{j}}"
 project = "raster-stages/prompt-check"
 inputs.bound = {{ from = "prompt_bind_p{{j}}" }}
 inputs.previous = {{ from = "prompt_check_p{{j-1}}", first = "prompt_check_p0" }}
-inputs.marks = {{ input = "prompt_marks_{{j}}" }}
+inputs.marks = {{ input = "prompt_marks", index = "{{j}}" }}
 
 [[pipeline.repeat]]
 name = "claimed_embed"
 index = "k"
-count = 0
+count = {{ len = "claimed_ids" }}
+
+  [[pipeline.repeat.stage]]
+name = "embed_c{{k}}"
+project = "raster-stages/input-embedding"
+inputs.claimed = {{ input = "claimed_ids", index = "{{k}}" }}
 
 [[pipeline.repeat]]
 name = "layers"
@@ -96,13 +105,13 @@ project = "raster-stages/prefill-range"
 name = "range_p{{j}}_l{{l}}"
 index = "j"
 start = 1
-count = 0
+count = {{ len = "prompt_text" }}
 project = "raster-stages/prefill-range"
 
   [[pipeline.repeat.stage]]
 name = "range_c{{k}}_l{{l}}"
 index = "k"
-count = 0
+count = {{ len = "claimed_ids" }}
 project = "raster-stages/prefill-range"
 
 [[pipeline.stage]]
@@ -113,9 +122,25 @@ project = "raster-stages/sequence-check"
 name = "claimed"
 index = "k"
 start = 1
-count = 0
+count = {{ len = "claimed_ids" }}
 
-"#)).unwrap();
+  [[pipeline.repeat.stage]]
+name = "check_c{{k}}"
+project = "raster-stages/sequence-check"
+
+[input.prompt_bind_no_source]
+path = "model/prompt-bind/no_source.rastered"
+index_path = "model/prompt-bind/no_source.rindex"
+commitment = "n0"
+
+[input.prompt_bind_empty_prompt]
+path = "empty_prompt.rastered"
+index_path = "empty_prompt.rindex"
+commitment = "0"
+"#
+        ),
+    )
+    .unwrap();
     let commitments = [inference_manifest::ModelCommitment {
         role: String::from("embedding"),
         commitment: name.to_string(),

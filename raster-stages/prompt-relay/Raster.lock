@@ -28,5 +28,5 @@
     "build_mode": "local",
     "rustc": "rustc 1.97.0-dev (e638c6cfe 2026-07-15)"
   },
-  "guest_inputs": "504ea5ea32d55d9f22612ab30ab2896553b007ed1bec5e88fae31f99ae83f4a7"
+  "guest_inputs": "190a66c5c5c0e3bd2b148eab5b432f4f7e79097f08e5d69bdaee7fd0ac44a7ff"
 }

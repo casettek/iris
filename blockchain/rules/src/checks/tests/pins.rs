@@ -108,26 +108,28 @@ fn a_templates_run_inputs_are_what_a_run_writes() {
 name = "iwebs"
 
 [pipeline.input.prompt_text]
-index = "j"
-path = "/repo/target/iwebs/run-prompt-placeholder/text_{j}.rastered"
-commitments = []
+max_len = 8
 
 [pipeline.input.transformer_layer]
-index = "l"
-path = "/repo/model/layer_{l}.rastered"
-commitments = []
+len = 2
+
+[pipeline.input.source_recipe]
+
+[pipeline.input.config]
+
+[pipeline.input.tokenizer]
 
 [[pipeline.stage]]
 name = "source"
 project = "raster-stages/prompt-source"
-inputs.recipe = { run = "source_recipe" }
+inputs.recipe = { input = "source_recipe" }
 
 [[pipeline.stage]]
 name = "prompt_bind_p0"
 project = "raster-stages/prompt-bind"
-inputs.text = { input = "prompt_text_0" }
-inputs.config = { external = { path = "/repo/target/iwebs/run-prompt-placeholder/config.rastered", index_path = "x", commitment = "0" } }
-inputs.tokenizer = { external = { path = "/repo/model/tokenizer.rastered", index_path = "x", commitment = "t" } }
+inputs.text = { input = "prompt_text", index = "0" }
+inputs.config = { input = "config" }
+inputs.tokenizer = { input = "tokenizer" }
 inputs.source = { from = "source" }
 
 [[pipeline.repeat]]
@@ -139,7 +141,17 @@ count = 2
   [[pipeline.repeat.stage]]
 name = "range_p0_l{l}"
 project = "raster-stages/prefill-range"
-inputs.layer = { input = "transformer_layer_{l}" }
+inputs.layer = { input = "transformer_layer", index = "{l}" }
+
+[input.tokenizer]
+path = "/repo/model/tokenizer.rastered"
+commitment = "t"
+
+[input.transformer_layer]
+index = "l"
+path = "/repo/model/layer_{l}.rastered"
+len = 2
+commitments = ["l0", "l1"]
 "#;
     let run_inputs = pipeline_run_inputs(template).unwrap();
     let of = |project: &str| {
@@ -161,24 +173,39 @@ fn the_wiring_is_read_from_the_pipeline_template() {
 [pipeline]
 name = "iwebs"
 
+[pipeline.input.prompt_text]
+max_len = 8
+
+[pipeline.input.claimed_ids]
+max_len = 8
+
+[pipeline.input.transformer_layer]
+len = 2
+
+[pipeline.input.tokenizer]
+
+[pipeline.input.empty_prompt]
+
+[pipeline.input.empty_sequence]
+
 [[pipeline.stage]]
 name = "prompt_bind_p0"
 project = "/repo/raster-stages/prompt-bind"
-inputs.tokenizer = { external = { path = "t", commitment = "aa" } }
-inputs.text = { input = "prompt_text_0" }
-inputs.previous = { external = { path = "e", commitment = "e0" } }
+inputs.tokenizer = { input = "tokenizer" }
+inputs.text = { input = "prompt_text", index = "0" }
+inputs.previous = { input = "empty_prompt" }
 
 [[pipeline.repeat]]
 name = "prompt"
 index = "j"
 start = 1
-count = 0
+count = { len = "prompt_text" }
 
   [[pipeline.repeat.stage]]
 name = "prompt_bind_p{j}"
 project = "/repo/raster-stages/prompt-bind"
-inputs.tokenizer = { external = { path = "t", commitment = "aa" } }
-inputs.text = { input = "prompt_text_{j}" }
+inputs.tokenizer = { input = "tokenizer" }
+inputs.text = { input = "prompt_text", index = "{j}" }
 inputs.previous = { from = "prompt_bind_p{j-1}", first = "prompt_bind_p0" }
 
 [[pipeline.repeat]]
@@ -189,20 +216,38 @@ count = 2
   [[pipeline.repeat.stage]]
 name = "range_p{j}_l{l}"
 index = "j"
-count = 0
+count = { len = "prompt_text" }
 project = "/repo/raster-stages/prefill-range"
 inputs.activations = { from = "range_p{j}_l{l-1}", first = "prompt_bind_p{j}" }
-inputs.prior_kv = { external = { path = "k", commitment = "e1" } }
-inputs.layer = { input = "transformer_layer_{l}" }
+inputs.prior_kv = { input = "empty_sequence" }
+inputs.layer = { input = "transformer_layer", index = "{l}" }
 
   [[pipeline.repeat.stage]]
 name = "range_c{k}_l{l}"
 index = "k"
-count = 0
+count = { len = "claimed_ids" }
 project = "/repo/raster-stages/prefill-range"
-inputs.activations = { from = "range_c{k}_l{l-1}", first = "prompt_bind_p@LAST_PROMPT_RANGE@" }
-inputs.prior_kv = { from = "range_c{k-1}_l{l}", first = "range_p@LAST_PROMPT_RANGE@_l{l}" }
-inputs.layer = { input = "transformer_layer_{l}" }
+inputs.activations = { from = "range_c{k}_l{l-1}", first = "prompt_bind_p{last(prompt_text)}" }
+inputs.prior_kv = { from = "range_c{k-1}_l{l}", first = "range_p{last(prompt_text)}_l{l}" }
+inputs.layer = { input = "transformer_layer", index = "{l}" }
+
+[input.tokenizer]
+path = "t"
+commitment = "aa"
+
+[input.empty_prompt]
+path = "e"
+commitment = "e0"
+
+[input.empty_sequence]
+path = "k"
+commitment = "e1"
+
+[input.transformer_layer]
+index = "l"
+path = "layer{l}"
+len = 2
+commitments = ["l0", "l1"]
 "#;
     let wiring = pipeline_wiring(template).unwrap();
     let input = |name: &str, producers: &[&str], empty_values: &[&str]| PipedInput {
@@ -242,7 +287,7 @@ fn two_inferences_of_one_pipeline_are_wired_to_their_own_programs() {
 [[pipeline.stage]]
 name = "{label}prompt_bind_p0"
 project = "/repo/raster-stages/prompt-bind"
-inputs.previous = {{ external = {{ path = "e", commitment = "e0" }} }}
+inputs.previous = {{ input = "{label}empty_prompt" }}
 
 [[pipeline.repeat]]
 name = "{label}layers"
@@ -265,11 +310,21 @@ inputs.activations = {{ from = "{label}range_p0_l1" }}
 [[pipeline.stage]]
 name = "result"
 project = "/repo/raster-stages/consensus-result"
-inputs.first = { from = "m0_check_c@m0_LAST_CLAIMED_RANGE@" }
-inputs.second = { from = "m1_check_c@m1_LAST_CLAIMED_RANGE@" }
+inputs.first = { from = "m0_check_c{last(m0_claimed_ids)}" }
+inputs.second = { from = "m1_check_c{last(m1_claimed_ids)}" }
+
+[input.m0_empty_prompt]
+path = "e"
+commitment = "e0"
+
+[input.m1_empty_prompt]
+path = "e"
+commitment = "e0"
 "#;
     let template = format!(
-        "[pipeline]\nname = \"iwebs\"\n{}{}{result}",
+        "[pipeline]\nname = \"iwebs\"\n\n[pipeline.input.m0_empty_prompt]\n\n\
+         [pipeline.input.m1_empty_prompt]\n\n[pipeline.input.m0_claimed_ids]\nmax_len = 8\n\n\
+         [pipeline.input.m1_claimed_ids]\nmax_len = 8\n{}{}{result}",
         segment("m0_", "prefill-range"),
         segment("m1_", "layer-mistral")
     );

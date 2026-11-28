@@ -65,8 +65,23 @@ decided. The last is what Raster would have to change.
   challenger stated for it (`TerminalMatch`). The contract does not take it,
   so such a challenge cannot be dismissed on chain. It needs the stated
   output compared with the one the window ends in.
-- **Raster's admission of a challenge.** `iwebs challenge check` asks Raster
-  whether it admits the challenge (`verify_challenge`). The contract makes
+- **Raster's claim is not the claim.** Raster commits to a pipeline run with a
+  header over Merkle trees, of a pinned structure, and proves a stage's place
+  in that structure in a guest. No contract here reads that header or checks
+  those proofs: Raster has no encoding of them a contract can read. So a claim
+  is still IWEBS's checkpoint list, a stage's place is still checked by the
+  contract's own rules, and the stage challenge and its defence rule are
+  IWEBS's copy of the ones Raster had before
+  (`blockchain/rules/src/checks/stage_dispute.rs`). The manifest is Raster's:
+  IWEBS derives the same structure digest from it, and the parity gate holds
+  the two to each other.
+- **The constants are run inputs.** The empty values a pipeline starts from
+  (`no_source`, `empty_prompt`, `empty_sequence`, `no_claim`) are run inputs
+  the import gives, and a procedure pins their commitments. Raster's advice is
+  that a value a pipeline's meaning rests on is made by a stage that takes
+  nothing.
+- **The admission of a challenge.** `iwebs challenge check` asks whether the
+  challenge is admitted (`verify_challenge`). The contract makes
   the trace-shape checks of that admission and not the rest, and the attester
   signs only that the posted body is a well-formed trace with the header the
   challenge names.

@@ -16,13 +16,15 @@ The stable format types and filenames live in `procedure/definition` and `blockc
 
 The same model-scoped directory owns the imported Raster externals under
 `runtime/model-artifacts/<model-id>/raster/`. Stage program directories remain
-under `raster-stages/*`; pipeline manifests bind those programs to explicit
-external `path` / `index_path` entries in the model artifact directory.
+under `raster-stages/*`. A pipeline manifest binds those programs to run
+inputs by name and holds no file: the import's `Raster.toml` lists each of its
+files and its commitment in `[input.<name>]` tables after its stages, and a
+run's inputs file (`Raster.inputs.toml`) gives every input its file.
 
 Run-specific inputs are not model artifacts. The original text, the configuration,
 each range's cut and each claimed range are written under
-`target/iwebs/runs/<run-id>/prompt/`, and prompt-free pipeline templates use a
-`target/iwebs/run-prompt-placeholder/` binding that run preparation replaces.
+`target/iwebs/runs/<run-id>/prompt/`. A pipeline template declares them as run
+inputs and gives them no value: the run's inputs file does.
 
 A run is described by two files. `specification.toml` defines the procedure:
 
@@ -109,7 +111,7 @@ say the same thing give the same commitments.
 A `[[model]]` table's `manifest` must name a version 4 manifest. Older manifests are refused with
 an instruction to re-import.
 
-`prepared_run.json` (version 4) freezes the resolved prompt, rendered prompt, initial pieces, EOS ids, model manifest hash, generated run manifest path/hash, and token count for claim/challenge reproducibility.
+`prepared_run.json` freezes the resolved prompt, rendered prompt, initial pieces, EOS ids, model manifest hash, the run manifest's path, one hash over the run's manifest and its inputs file, and the token count, for claim/challenge reproducibility.
 
 ## Checkpoints
 

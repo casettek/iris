@@ -48,8 +48,12 @@ fn native_prefix_stops_before_later_sequential_and_parallel_stages() {
     let external = |name: &str, (data, index, commitment): (Vec<u8>, Vec<u8>, String)| {
         fs::write(root.join(format!("{name}.rastered")), data).unwrap();
         fs::write(root.join(format!("{name}.rindex")), index).unwrap();
-        format!(
-            "inputs.{name} = {{ external = {{ path = \"{name}.rastered\", index_path = \"{name}.rindex\", commitment = \"{commitment}\" }} }}\n"
+        (
+            format!("[pipeline.input.{name}]\n"),
+            format!("inputs.{name} = {{ input = \"{name}\" }}\n"),
+            format!(
+                "[input.{name}]\npath = \"{name}.rastered\"\nindex_path = \"{name}.rindex\"\ncommitment = \"{commitment}\"\n"
+            ),
         )
     };
     raster::init();
@@ -61,7 +65,7 @@ fn native_prefix_stops_before_later_sequential_and_parallel_stages() {
         ..Default::default()
     };
     let witness = sequence_check::prompt::tokenizer_witness(&tokenizer).unwrap();
-    let inputs = [
+    let given = [
         external(
             "tokenizer",
             raster::encode_raster_value(&tokenizer).unwrap(),
@@ -82,8 +86,13 @@ fn native_prefix_stops_before_later_sequential_and_parallel_stages() {
             })
             .unwrap(),
         ),
-    ]
-    .concat();
+    ];
+    let declarations: String = given
+        .iter()
+        .map(|(declared, _, _)| declared.as_str())
+        .collect();
+    let inputs: String = given.iter().map(|(_, bound, _)| bound.as_str()).collect();
+    let values: String = given.iter().map(|(_, _, value)| value.as_str()).collect();
     // Later stages intentionally have no usable inputs: they must not execute.
     fs::write(
         &manifest,
@@ -91,6 +100,8 @@ fn native_prefix_stops_before_later_sequential_and_parallel_stages() {
             r#"
 [pipeline]
 name = "prefix-test"
+result = "check_c0"
+{declarations}
 [[pipeline.stage]]
 name = "prompt_check_p0"
 project = "raster-stages/prompt-check"
@@ -107,6 +118,7 @@ project = "raster-stages/prefill-prepare-aux"
 [[pipeline.stage]]
 name = "check_c0"
 project = "raster-stages/sequence-check"
+{values}
 "#
         ),
     )

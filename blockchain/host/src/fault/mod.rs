@@ -198,13 +198,12 @@ pub fn prove(args: ProveArgs) -> Result<()> {
         .run_manifest_path
         .as_ref()
         .context("missing run manifest")?;
-    inference_manifest::verify_file_sha256(
+    crate::challenge::verify_run_pipeline_sha256(
         manifest,
         prepared
             .run_manifest_sha256
             .as_ref()
             .context("missing manifest hash")?,
-        "frozen run",
     )?;
     for inference in &prepared.inferences {
         inference_manifest::verify_file_sha256(
@@ -419,7 +418,7 @@ pub fn prove(args: ProveArgs) -> Result<()> {
         claimed_checkpoint,
         &challenge,
         &journal,
-        &raster_prover::pipeline_fault::transition_guest_image_id(),
+        &raster_prover::pipeline_check::transition_guest_image_id(),
     )?;
     if !selected_window.is_null() {
         ensure!(
@@ -492,7 +491,7 @@ fn validate_estimate_report(report: &serde_json::Value, disputed: &CommitmentFil
 /// Raster's own defence rule, applied to the checkpoint.
 fn defends(
     checkpoint: &procedure_definition::Checkpoint,
-    challenge: &raster_core::pipeline::StageChallenge,
+    challenge: &blockchain_rules::checks::stage_dispute::StageChallenge,
     journal: &TransitionJournal,
     transition_image_id: &[u8],
 ) -> Result<()> {

@@ -311,8 +311,10 @@ what the contract takes. Nothing else is proven for the blockchain.
 6. The Groth16 seal verifies over the whole journal, as a proof of the
    transition program.
 
-Steps 2 to 5 are the checks `raster_core::pipeline::defend` makes for a
-refutation. Step 4 is there because a real proof that some other trace is
+Steps 2 to 5 are the checks `defend` makes for a refutation
+(`blockchain/rules/src/checks/stage_dispute.rs`: Raster's stage defence as it
+was before its pipeline structure commitment, kept here because the contract
+makes these checks). Step 4 is there because a real proof that some other trace is
 false would otherwise dismiss an honest challenge. Step 5 is there because a
 real proof that the trace is not a run of some other program, or on other
 inputs, is true of every trace.

@@ -242,11 +242,7 @@ fn run_honest(
     })?;
     let raster_dir = dir.join("raster");
     fs::create_dir(&raster_dir)?;
-    let mut run = command(raster, root);
-    run.args(["raster", "pipeline", "run"])
-        .arg(&prepared.manifest_path)
-        .args(["--no-auth", "--run"])
-        .arg(&raster_dir);
+    let run = super::raster_pipeline_run(raster, root, &prepared.manifest_path, &raster_dir)?;
     logged(run, &dir.join("raster.log")).context("pipeline-raster execution")?;
     for (name, native_run) in [("pipeline-native", false), ("native-run", true)] {
         let mut run = command(exe, root);
@@ -406,18 +402,12 @@ fn run_fault(
     let texts = procedure_prepare::write_bound_text(&bound.ranges, &files)?;
     let text_digest = procedure_prepare::write_text_digest(&bound.text_digest, &files)?;
     let manifest = dir.join("Raster.toml");
-    fs::write(
-        &manifest,
-        prompt_only_manifest(template, &texts, &[], Some(&text_digest), Some(inputs))?,
-    )?;
+    prompt_only_manifest(template, &texts, &[], Some(&text_digest), Some(inputs))?
+        .write(&manifest)?;
 
     let raster_dir = dir.join("raster");
     fs::create_dir(&raster_dir)?;
-    let mut run = command(raster, root);
-    run.args(["raster", "pipeline", "run"])
-        .arg(&manifest)
-        .args(["--no-auth", "--run"])
-        .arg(&raster_dir);
+    let run = super::raster_pipeline_run(raster, root, &manifest, &raster_dir)?;
     logged(run, &dir.join("raster.log"))
         .with_context(|| format!("source fault `{name}`: a Raster stage did not finish"))?;
     let native_dir = procedure_pipeline::CheckpointedInferenceExecutor
@@ -488,7 +478,7 @@ pub(super) fn run_source_scenario(
         .context("the honest claim with a source")?;
 
     // The honest run's own pipeline, cut down to the source stage and the binds.
-    let template = fs::read_to_string(&prepared.manifest_path)?;
+    let template = super::run_pipeline_text(&prepared.manifest_path)?;
     let prompt = &prepared.prepared_run.first()?.prompt;
     let raw_prompt = prepared.prepared_run.raw_prompt;
     let range_size = model.range_size as usize;

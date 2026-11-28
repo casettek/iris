@@ -16,6 +16,7 @@ use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use blockchain_rules::checks::read_input_manifest;
+use procedure_definition::pipeline_manifest::{render_inputs, InputValue, InputValues};
 use procedure_definition::CheckpointList;
 use procedure_pipeline::pipeline_runner::{expanded_stages, ExpandedInput, ExpandedStage};
 use sha2::{Digest, Sha256};
@@ -23,10 +24,12 @@ use sha2::{Digest, Sha256};
 /// The arranged pipeline's file name, beside the run's own manifest.
 pub const ARRANGED_MANIFEST: &str = "claim_arranged.toml";
 
-/// A pipeline manifest that binds every stage as a claim's checkpoints do.
+/// A pipeline that binds every stage as a claim's checkpoints do: its
+/// manifest, and the inputs file that gives each value a stage is bound to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arranged {
     pub manifest: String,
+    pub inputs: String,
     /// The inputs the claim gives a stage otherwise than the pipeline does.
     pub rearranged: Vec<Rearranged>,
 }
@@ -154,8 +157,10 @@ pub fn arrange(
             inputs,
         });
     }
+    let (manifest, inputs) = render(run_manifest, &stages)?;
     Ok(Arranged {
-        manifest: render(run_manifest, &stages)?,
+        manifest,
+        inputs,
         rearranged,
     })
 }
@@ -177,8 +182,11 @@ fn same_binding(left: &ExpandedInput, right: &ExpandedInput) -> bool {
     }
 }
 
-/// The stages as a pipeline manifest with nothing to expand.
-fn render(run_manifest: &Path, stages: &[ExpandedStage]) -> Result<String> {
+/// The stages as a pipeline with nothing to expand: a manifest of plain
+/// stages, and its inputs file. Every file a stage is bound to is a run input
+/// of its own, named by its place among them, so a file two stages are given
+/// is declared once.
+fn render(run_manifest: &Path, stages: &[ExpandedStage]) -> Result<(String, String)> {
     let document: toml::Value = toml::from_str(
         &fs::read_to_string(run_manifest)
             .with_context(|| format!("failed to read {}", run_manifest.display()))?,
@@ -193,13 +201,13 @@ fn render(run_manifest: &Path, stages: &[ExpandedStage]) -> Result<String> {
                 .with_context(|| format!("{} has no pipeline {key}", run_manifest.display()))?,
         ))
     };
-    let mut out = format!(
-        "[pipeline]\nname = {}\nversion = {}\n",
-        header("name")?,
-        header("version")?
-    );
+    let result = stages
+        .last()
+        .context("a claim with no checkpoint describes no pipeline")?;
+    let mut named: Vec<InputValue> = Vec::new();
+    let mut body = String::new();
     for stage in stages {
-        out.push_str(&format!(
+        body.push_str(&format!(
             "\n[[pipeline.stage]]\nname = {}\nproject = {}\n",
             quoted(&stage.name),
             quoted(&stage.project)
@@ -218,21 +226,40 @@ fn render(run_manifest: &Path, stages: &[ExpandedStage]) -> Result<String> {
                     index_path,
                     commitment,
                 } => {
-                    let index_path = index_path
-                        .as_ref()
-                        .map(|path| format!("index_path = {}, ", quoted(path)))
-                        .unwrap_or_default();
-                    format!(
-                        "{{ external = {{ path = {}, {index_path}commitment = {} }} }}",
-                        quoted(path),
-                        quoted(commitment)
-                    )
+                    let value = InputValue {
+                        path: path.clone(),
+                        index_path: index_path.clone(),
+                        commitment: commitment.clone(),
+                    };
+                    let at = match named.iter().position(|known| *known == value) {
+                        Some(at) => at,
+                        None => {
+                            named.push(value);
+                            named.len() - 1
+                        }
+                    };
+                    format!("{{ input = \"value_{at}\" }}")
                 }
             };
-            out.push_str(&format!("inputs.{input} = {bound}\n"));
+            body.push_str(&format!("inputs.{input} = {bound}\n"));
         }
     }
-    Ok(out)
+    let mut manifest = format!(
+        "[pipeline]\nname = {}\nversion = {}\nresult = {}\n",
+        header("name")?,
+        header("version")?,
+        quoted(&result.name)
+    );
+    let values: InputValues = named
+        .into_iter()
+        .enumerate()
+        .map(|(at, value)| (format!("value_{at}"), vec![value]))
+        .collect();
+    for name in values.keys() {
+        manifest.push_str(&format!("\n[pipeline.input.{name}]\n"));
+    }
+    manifest.push_str(&body);
+    Ok((manifest, render_inputs(&values)))
 }
 
 fn quoted(text: &str) -> String {
@@ -247,17 +274,17 @@ mod tests {
     const RUN: &str = r#"[pipeline]
 name = "iwebs"
 version = "0.1.0"
+result = "layer_l{last(weights)}"
 
 [pipeline.input.weights]
-index = "l"
-path = "model/layer{l}.rastered"
-index_path = "model/layer{l}.rindex"
-commitments = ["aa", "bb"]
+len = 2
+
+[pipeline.input.text]
 
 [[pipeline.stage]]
 name = "first"
 project = "stages/first"
-inputs.text = { external = { path = "run/text.rastered", index_path = "run/text.rindex", commitment = "11" } }
+inputs.text = { input = "text" }
 
 [[pipeline.repeat]]
 name = "layers"
@@ -267,8 +294,22 @@ count = 2
   [[pipeline.repeat.stage]]
 name = "layer_l{l}"
 project = "stages/layer"
-inputs.layer = { input = "weights_{l}" }
+inputs.layer = { input = "weights", index = "{l}" }
 inputs.state = { from = "layer_l{l-1}", first = "first" }
+"#;
+
+    /// The values the run above is given.
+    const RUN_INPUTS: &str = r#"[input.weights]
+index = "l"
+path = "model/layer{l}.rastered"
+index_path = "model/layer{l}.rindex"
+len = 2
+commitments = ["aa", "bb"]
+
+[input.text]
+path = "run/text.rastered"
+index_path = "run/text.rindex"
+commitment = "11"
 "#;
 
     /// A run directory with the manifest above, and a claim directory with
@@ -288,6 +329,11 @@ inputs.state = { from = "layer_l{l-1}", first = "first" }
         fs::create_dir_all(&dir).unwrap();
         let run_manifest = dir.join("Raster.toml");
         fs::write(&run_manifest, RUN).unwrap();
+        fs::write(
+            procedure_definition::pipeline_manifest::inputs_path(&run_manifest),
+            RUN_INPUTS,
+        )
+        .unwrap();
         let claim_dir = dir.join("claim");
         let mut checkpoints = Vec::new();
         for (stage, inputs, sources) in lists {
@@ -329,6 +375,11 @@ inputs.state = { from = "layer_l{l-1}", first = "first" }
             std::process::id()
         ));
         fs::write(&path, &arranged.manifest).unwrap();
+        fs::write(
+            procedure_definition::pipeline_manifest::inputs_path(&path),
+            &arranged.inputs,
+        )
+        .unwrap();
         expanded_stages(&path).unwrap()
     }
 

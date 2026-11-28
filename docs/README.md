@@ -64,10 +64,10 @@ source cannot be edited without re-locking the stages:
 - [Checking claimed prompt tokens](proposals/claimed-prompt-tokens.md): with
   the argument for why a pair check is enough.
 
-One proposal is open:
+One note is kept because it says what was taken from Raster's pipeline
+structure commitment and what was not:
 
-- [Following Raster's pipeline structure commitment](proposals/raster-pipeline-structure.md):
-  what IWEBS changes to build on Raster's `main` again, in steps.
+- [Following Raster's pipeline structure commitment](proposals/raster-pipeline-structure.md)
 
 Everything else that was a proposal is built, and is described by the pages
 above. The repository's history has the proposals themselves.

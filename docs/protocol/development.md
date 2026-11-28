@@ -106,4 +106,4 @@ cargo raster pipeline run --no-auth --show-output
 cargo raster show target/raster/pipelines-no-auth/latest/check_c0/output.bin
 ```
 
-`target/`, `*.rastered`, and `*.rindex` are generated artifacts. A pipeline manifest comes from `model import` (the template) and `claim build` (filled in for one run, under `target/iwebs/runs/<run>/`); run the commands above from that directory or pass it as the manifest.
+`target/`, `*.rastered`, and `*.rindex` are generated artifacts. A pipeline manifest comes from `model import` (the model's segment) and `claim build` (the run's `Raster.toml` and `Raster.inputs.toml`, under `target/iwebs/runs/<run>/`); run the commands above from that directory or pass it as the manifest. Raster runs a pipeline it has pinned, so run `cargo raster pipeline lock` there first.

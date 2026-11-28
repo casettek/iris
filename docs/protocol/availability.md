@@ -176,7 +176,8 @@ On a claim, at submission:
    posted is a fault of the checkpoint that names it.
 
 On a challenge, at submission: it is about the checkpoint the claim lists at
-that stage, the stage names an approved program, Raster admits it, and the
+that stage, the stage names an approved program, it is admitted on its own
+bytes, and the
 trace body is posted for the challenger it names, proven and retrievable past
 the submission time plus the fault-proof period.
 

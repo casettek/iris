@@ -5,48 +5,37 @@
 use std::collections::BTreeMap;
 
 use ::common_identity::context::parse_id;
-use raster_core::pipeline::{
-    defend, DefenceInput, DefenceJournal, DefenceRefusal, InputBindingSource, PipelineCommitment,
-    PipelineShape, StageChallenge, StageCheckpoint,
-};
+use raster_core::pipeline_structure::commitment::PipelineClaim;
 use raster_core::transition::{TraceCommitmentHeader, TransitionJournal, TransitionState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::stage_dispute::{
+    defend, DefenceInput, DefenceJournal, DefenceRefusal, PipelineCommitment, PipelineShape,
+    StageChallenge, StageCheckpoint,
+};
 use crate::availability::PostedBlob;
 use procedure_definition::checkpoint::{Checkpoint, CheckpointList};
 
 /// Where a claim's checkpoints are not the boundaries a Raster pipeline run of
 /// the same claim committed, or `None` when every one is: the same stages in
-/// the same order, each with Raster's program id, input manifest commitment,
-/// producers and output commitments.
-pub fn raster_boundary_mismatch(
-    list: &CheckpointList,
-    pipeline: &PipelineCommitment,
-) -> Option<String> {
-    if list.checkpoints.len() != pipeline.stages.len() {
+/// the same order, each with Raster's program id, input manifest commitment
+/// and output commitments.
+///
+/// A Raster checkpoint names no producers: where a stage's inputs come from
+/// is the pipeline's structure, which Raster's own audit of its run checks. A
+/// claim's checkpoints do name them, and a wrong one is caught twice over
+/// here: a stage given another value has another input manifest commitment.
+pub fn raster_boundary_mismatch(list: &CheckpointList, pipeline: &PipelineClaim) -> Option<String> {
+    let stages = &pipeline.checkpoints;
+    if list.checkpoints.len() != stages.len() {
         return Some(format!(
             "the claim has {} checkpoints, the Raster run {} stages",
             list.checkpoints.len(),
-            pipeline.stages.len()
+            stages.len()
         ));
     }
-    for (index, (checkpoint, stage)) in list.checkpoints.iter().zip(&pipeline.stages).enumerate() {
-        let raster_sources = stage
-            .input_bindings
-            .iter()
-            .filter_map(|(input, source)| match source {
-                InputBindingSource::Piped { stage } => Some(format!("{input}={stage}")),
-                InputBindingSource::External => None,
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let claimed_sources = checkpoint
-            .input_sources
-            .iter()
-            .map(|(input, stage)| format!("{input}={stage}"))
-            .collect::<Vec<_>>()
-            .join(" ");
+    for (index, (checkpoint, stage)) in list.checkpoints.iter().zip(stages).enumerate() {
         for (field, claimed, raster) in [
             ("stage name", checkpoint.stage.clone(), stage.name.clone()),
             (
@@ -59,7 +48,6 @@ pub fn raster_boundary_mismatch(
                 checkpoint.input_commitment.clone(),
                 hex::encode(&stage.input_manifest_commitment),
             ),
-            ("producers", claimed_sources, raster_sources),
             (
                 "output structural commitment",
                 checkpoint.output_commitment.clone(),
@@ -83,11 +71,11 @@ pub fn raster_boundary_mismatch(
     None
 }
 
-/// The Raster pipeline commitment that stands for one checkpoint in a dispute.
+/// The commitment that stands for one checkpoint in a dispute.
 ///
-/// Raster's challenge and defence name a pipeline commitment and a stage of it,
-/// and read three things of that stage: its program, its input manifest and
-/// the hash of its output. A checkpoint holds exactly those. So a dispute
+/// A stage challenge and its defence name a commitment and a stage of it
+/// ([`super::stage_dispute`]), and read three things of that stage: its
+/// program, its input manifest and the hash of its output. A checkpoint holds exactly those. So a dispute
 /// about a checkpoint is a dispute about a pipeline of one stage built from it,
 /// with nothing else in it: no bindings, no manifest digest and no repeats.
 ///
@@ -227,7 +215,7 @@ impl std::fmt::Display for DefenceRejection {
 /// be a proof about this stage. Otherwise a window proven over another
 /// program, or over other inputs, would dismiss an honest challenge, since
 /// the challenger's trace always diverges from a run it is not a trace of.
-/// The rule is Raster's own (`raster_core::pipeline::defend`), applied to the
+/// The rule is [`defend`], applied to the
 /// one-stage commitment built from the checkpoint: the window was proven
 /// against the challenger's trace commitment, runs the checkpoint's program
 /// on the checkpoint's inputs, and ends either in a divergence or, on an
@@ -322,7 +310,7 @@ impl std::fmt::Display for FaultProofRejection {
 /// journal names the programs its earlier steps and its inputs were checked
 /// by, and a proof that names others was checked by nothing known.
 ///
-/// These are the checks of `raster_core::pipeline::defend` for a refutation, on
+/// These are the checks of [`defend`] for a refutation, on
 /// what a contract holds of the challenge: the digest of the trace it posted
 /// and the disputed checkpoint's program and inputs. A window that ends by
 /// matching the trace (`TerminalMatch`), which Raster takes as a defence when

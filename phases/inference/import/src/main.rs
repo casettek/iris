@@ -770,18 +770,7 @@ fn pipeline_template(
         "witness",
         &embedding_witness,
     );
-    let range_input = |name: &str, family: &str, index: &str| {
-        let path = |extension: &str| {
-            path_string(
-                &Path::new(RUN_PLACEHOLDER_DIR).join(format!("{family}_{{{index}}}.{extension}")),
-            )
-        };
-        format!(
-            "\n[pipeline.input.{name}]\nindex = \"{index}\"\npath = {:?}\nindex_path = {:?}\ncommitments = []\n",
-            path("rastered"),
-            path("rindex"),
-        )
-    };
+    let range_input = |name: &str| format!("\n[pipeline.input.{name}]\nmax_len = {MAX_RANGES}\n");
     let last_layer = pipeline.layers - 1;
     let first_shared = pipeline
         .layers
@@ -797,10 +786,11 @@ fn pipeline_template(
     }
 
     let mut out = String::from("[pipeline]\nname = \"iwebs\"\nversion = \"0.1.0\"\n");
-    out.push_str(&indexed_model_inputs(pipeline, layout, prefill_stages)?);
-    out.push_str(&range_input("prompt_text", "text", "j"));
-    out.push_str(&range_input("prompt_marks", "marks", "j"));
-    out.push_str(&range_input("claimed_ids", "claimed", "k"));
+    let (model_inputs, model_values) = indexed_model_inputs(pipeline, layout, prefill_stages)?;
+    out.push_str(&model_inputs);
+    out.push_str(&range_input("prompt_text"));
+    out.push_str(&range_input("prompt_marks"));
+    out.push_str(&range_input("claimed_ids"));
     // The empty values range 0 starts from.
     use inference_kernels::kernels::origin;
     let empty_sequence = write_external(
@@ -872,7 +862,7 @@ fn pipeline_template(
              project = \"raster-stages/prompt-bind\"\n\
              {descriptor_line}\n\
              {tokenizer_line}\
-             inputs.text = {{ input = \"prompt_text_{j}\" }}\n\
+             inputs.text = {{ input = \"prompt_text\", index = \"{j}\" }}\n\
              {}\
              {}\
              {}\
@@ -884,7 +874,7 @@ fn pipeline_template(
              {tokenizer_line}\
              inputs.bound = {{ from = \"prompt_bind_p{j}\" }}\n\
              {check_previous}\
-             inputs.marks = {{ input = \"prompt_marks_{j}\" }}\n\
+             inputs.marks = {{ input = \"prompt_marks\", index = \"{j}\" }}\n\
              \n{header}\n\
              name = \"embed_p{j}\"\n\
              project = \"raster-stages/input-embedding\"\n\
@@ -925,7 +915,7 @@ fn pipeline_template(
             no_sequence("previous"),
         ],
     ));
-    out.push_str("\n[[pipeline.repeat]]\nname = \"prompt\"\nindex = \"j\"\nstart = 1\ncount = 0\n");
+    out.push_str("\n[[pipeline.repeat]]\nname = \"prompt\"\nindex = \"j\"\nstart = 1\ncount = { len = \"prompt_text\" }\n");
     out.push_str(&prompt_stages(
         "  [[pipeline.repeat.stage]]",
         "{j}",
@@ -934,13 +924,13 @@ fn pipeline_template(
             format!("inputs.previous = {{ from = \"{stage}_p{{j-1}}\", first = \"{stage}_p0\" }}\n")
         }),
     ));
-    out.push_str("\n[[pipeline.repeat]]\nname = \"claimed_embed\"\nindex = \"k\"\ncount = 0\n");
+    out.push_str("\n[[pipeline.repeat]]\nname = \"claimed_embed\"\nindex = \"k\"\ncount = { len = \"claimed_ids\" }\n");
     out.push_str(&format!(
         "\n  [[pipeline.repeat.stage]]\n\
          name = \"embed_c{{k}}\"\n\
          project = \"raster-stages/input-embedding\"\n\
          {}\
-         inputs.claimed = {{ input = \"claimed_ids_{{k}}\" }}\n\
+         inputs.claimed = {{ input = \"claimed_ids\", index = \"{{k}}\" }}\n\
          inputs.previous = {{ from = \"embed_c{{k-1}}\", first = \"embed_p{LAST_PROMPT_RANGE}\" }}\n\
          {embedding_line}",
         external_line("prompt", layout, "raster-stages/input-embedding", "no_prompt", &no_prompt),
@@ -963,21 +953,21 @@ fn pipeline_template(
         let mut text = format!(
             "\n[[pipeline.repeat]]\nname = \"{name}\"\nindex = \"l\"\nstart = {start}\ncount = {count}\n"
         );
-        let ranges: &[(&str, &str)] = if pipeline.auxiliary {
-            &[("p", "j"), ("c", "k")]
+        let ranges: &[(&str, &str, &str)] = if pipeline.auxiliary {
+            &[("p", "j", "prompt_text"), ("c", "k", "claimed_ids")]
         } else {
             &[]
         };
-        for (p, r) in ranges {
+        for (p, r, family) in ranges {
             text.push_str(&format!(
                 "\n  [[pipeline.repeat.stage]]\n\
                  name = \"aux_{p}{{{r}}}_l{{l}}\"\n\
                  index = \"{r}\"\n\
-                 count = 0\n\
+                 count = {{ len = \"{family}\" }}\n\
                  project = \"raster-stages/prefill-prepare-aux\"\n\
                  inputs.embedded = {{ from = \"embed_{p}{{{r}}}\" }}\n\
-                 inputs.layer = {{ input = \"aux_layer_{{l}}\" }}\n\
-                 inputs.witness = {{ input = \"aux_witness_{{l}}\" }}\n"
+                 inputs.layer = {{ input = \"aux_layer\", index = \"{{l}}\" }}\n\
+                 inputs.witness = {{ input = \"aux_witness\", index = \"{{l}}\" }}\n"
             ));
         }
         let prior_of_later_prompt_ranges = String::from(
@@ -991,13 +981,13 @@ fn pipeline_template(
             (
                 "p",
                 "{j}",
-                "index = \"j\"\nstart = 1\ncount = 0\n",
+                "index = \"j\"\nstart = 1\ncount = { len = \"prompt_text\" }\n",
                 prior_of_later_prompt_ranges,
             ),
             (
                 "c",
                 "{k}",
-                "index = \"k\"\ncount = 0\n",
+                "index = \"k\"\ncount = { len = \"claimed_ids\" }\n",
                 prior_of_claimed_ranges,
             ),
         ] {
@@ -1021,7 +1011,7 @@ fn pipeline_template(
                  {prior_kv}\
                  {donor_lines}\
                  {ple_line}\
-                 inputs.layer = {{ input = \"transformer_layer_{{l}}\" }}\n",
+                 inputs.layer = {{ input = \"transformer_layer\", index = \"{{l}}\" }}\n",
                 first_rows(p, range),
             ));
         }
@@ -1098,7 +1088,7 @@ fn pipeline_template(
         ),
     ));
     out.push_str(
-        "\n[[pipeline.repeat]]\nname = \"claimed\"\nindex = \"k\"\nstart = 1\ncount = 0\n",
+        "\n[[pipeline.repeat]]\nname = \"claimed\"\nindex = \"k\"\nstart = 1\ncount = { len = \"claimed_ids\" }\n",
     );
     out.push_str(&check_stage(
         "  [[pipeline.repeat.stage]]",
@@ -1108,11 +1098,103 @@ fn pipeline_template(
         ),
         String::from("inputs.prior = { from = \"check_c{k-1}\", first = \"check_c0\" }\n"),
     ));
-    Ok(out)
+    let (out, values) = name_bound_values(&out)?;
+    Ok(out + &model_values + &values)
 }
 
-/// Run preparation replaces this with the index of the last prompt range.
-const LAST_PROMPT_RANGE: &str = "@LAST_PROMPT_RANGE@";
+/// A segment as Raster reads one, from the segment as it is written above.
+///
+/// Above, a stage states where a value is and what it commits to on the line
+/// that binds it. Raster's manifest holds no value: a stage binds a declared
+/// run input, and a run gives the input's file. So each bound value is named
+/// here, after the stage project it is written under and its file, and
+/// declared, and its file and commitment are listed as the segment's own
+/// values. A value in a run's placeholder directory is one a run writes: it
+/// is declared and given no value.
+///
+/// Returns the manifest and the values, which follow it.
+fn name_bound_values(segment: &str) -> Result<(String, String), Box<dyn Error>> {
+    let quoted = |line: &str, key: &str| -> Option<String> {
+        let rest = &line[line.find(key)? + key.len()..];
+        let rest = rest.strip_prefix('"')?;
+        Some(rest[..rest.find('"')?].to_string())
+    };
+    let mut named: BTreeMap<String, Option<(String, String, String)>> = BTreeMap::new();
+    let mut lines = Vec::new();
+    for line in segment.lines() {
+        let trimmed = line.trim_start();
+        let Some((param, _)) = trimmed
+            .strip_prefix("inputs.")
+            .and_then(|rest| rest.split_once(" = { external = {"))
+        else {
+            lines.push(line.to_string());
+            continue;
+        };
+        let field = |key: &str| {
+            quoted(trimmed, key).ok_or_else(|| format!("a bound value states no {key}: {trimmed}"))
+        };
+        let (path, index_path, commitment) = (
+            field("path = ")?,
+            field("index_path = ")?,
+            field("commitment = ")?,
+        );
+        let file = Path::new(&path);
+        let stem = file
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| format!("a bound value has no file name: {path}"))?;
+        let (name, value) = if path.contains(RUN_PLACEHOLDER_DIR) {
+            (stem.to_string(), None)
+        } else {
+            let project = file
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|dir| dir.to_str())
+                .ok_or_else(|| format!("a bound value is under no stage project: {path}"))?;
+            (
+                format!("{}_{stem}", project.replace('-', "_")),
+                Some((path.clone(), index_path, commitment)),
+            )
+        };
+        if let Some(known) = named.get(&name) {
+            if *known != value {
+                return Err(format!("two values would be the run input `{name}`").into());
+            }
+        }
+        named.insert(name.clone(), value);
+        let indent = &line[..line.len() - trimmed.len()];
+        lines.push(format!("{indent}inputs.{param} = {{ input = \"{name}\" }}"));
+    }
+    let mut manifest = lines.join("\n");
+    manifest.push('\n');
+    let declarations: String = named
+        .keys()
+        .map(|name| format!("\n[pipeline.input.{name}]\n"))
+        .collect();
+    let stages = manifest
+        .find("\n[[pipeline.")
+        .ok_or("a segment has no stages")?;
+    manifest.insert_str(stages, &declarations);
+    let values = named
+        .iter()
+        .filter_map(|(name, value)| {
+            let (path, index_path, commitment) = value.as_ref()?;
+            Some(format!(
+                "\n[input.{name}]\npath = {path:?}\nindex_path = {index_path:?}\ncommitment = {commitment:?}\n"
+            ))
+        })
+        .collect();
+    Ok((manifest, values))
+}
+
+/// The index of the last prompt range, whichever a run's is.
+const LAST_PROMPT_RANGE: &str = "{last(prompt_text)}";
+
+/// The largest number of ranges a prompt or an output is declared to have.
+/// It is part of a pipeline's structure. A range holds many tokens, so this
+/// is far past any run made today, and a larger declared length costs
+/// nothing until it is used.
+const MAX_RANGES: u32 = 65_536;
 
 /// The empty prompt a claimed range embeds before its claimed ids.
 fn no_prompt_commitment(layout: &ArtifactLayout) -> Result<String, Box<dyn Error>> {
@@ -1156,7 +1238,7 @@ fn indexed_model_inputs(
     pipeline: &PipelineLayers,
     layout: &ArtifactLayout,
     stages: &[String],
-) -> Result<String, Box<dyn Error>> {
+) -> Result<(String, String), Box<dyn Error>> {
     let aux_layers = 0..if pipeline.auxiliary {
         pipeline.layers
     } else {
@@ -1178,35 +1260,51 @@ fn indexed_model_inputs(
             stage_external_commitment(stages, &format!("{}_l{layer}", pipeline.stage), "layer")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let render = |name: &str, dir: &str, commitments: &[String]| {
+    // An input's declaration, and its values: one file per layer.
+    let render = |name: &str, dir: &str, file: &str, commitments: &[String]| {
         let entries = commitments
             .iter()
             .enumerate()
             .map(|(index, commitment)| format!("  \"{commitment}\", # l{index}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let path = path_string(&layout.external_path(dir, "layer{l}", "rastered"));
-        let index_path = path_string(&layout.external_path(dir, "layer{l}", "rindex"));
-        format!(
-            "\n[pipeline.input.{name}]\n\
-             index = \"l\"\n\
-             path = \"{path}\"\n\
-             index_path = \"{index_path}\"\n\
-             commitments = [\n{entries}\n]\n"
+        let path = path_string(&layout.external_path(dir, &format!("{file}{{l}}"), "rastered"));
+        let index_path = path_string(&layout.external_path(dir, &format!("{file}{{l}}"), "rindex"));
+        let len = commitments.len();
+        (
+            format!("\n[pipeline.input.{name}]\nlen = {len}\n"),
+            format!(
+                "\n[input.{name}]\n\
+                 index = \"l\"\n\
+                 path = \"{path}\"\n\
+                 index_path = \"{index_path}\"\n\
+                 len = {len}\n\
+                 commitments = [\n{entries}\n]\n"
+            ),
         )
     };
-    let auxiliary = if pipeline.auxiliary {
-        render(
+    let mut families = Vec::new();
+    if pipeline.auxiliary {
+        families.push(render(
             "aux_witness",
             "raster-stages/prefill-prepare-aux",
+            "witness",
             &aux_witness,
-        )
-        .replace("layer{l}", "witness{l}")
-            + &render("aux_layer", "raster-stages/prefill-prepare-aux", &aux)
-    } else {
-        String::new()
-    };
-    Ok(auxiliary + &render("transformer_layer", pipeline.project, &transformer))
+        ));
+        families.push(render(
+            "aux_layer",
+            "raster-stages/prefill-prepare-aux",
+            "layer",
+            &aux,
+        ));
+    }
+    families.push(render(
+        "transformer_layer",
+        pipeline.project,
+        "layer",
+        &transformer,
+    ));
+    Ok(families.into_iter().unzip())
 }
 
 /// Q16.16 bits of an `f32`, through the local deterministic conversion so the

@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::locked_program_commitment;
+use crate::pipeline_manifest::{BindingDecl, PipelineManifest};
 use crate::procedure_kind::ProcedureKind;
 use inference_manifest::native_run::{model_id_of, ModelCommitment, ModelManifest};
 
@@ -349,82 +350,57 @@ fn stage_shape(name: &str) -> String {
 /// stage. Where another stage of the same project binds it to a fixed
 /// external instead, that external is the input's empty value.
 pub fn pipeline_wiring(template: &str) -> Result<Vec<(PathBuf, Vec<PipedInput>)>> {
-    let document: toml::Value =
-        toml::from_str(template).context("the pipeline template is not valid TOML")?;
-    let pipeline = document
-        .get("pipeline")
-        .context("the pipeline template has no [pipeline] table")?;
-    let stages_of = |table: &toml::Value| -> Vec<toml::Value> {
-        ["stage", "stages"]
-            .iter()
-            .filter_map(|key| table.get(*key).and_then(toml::Value::as_array))
-            .flatten()
-            .cloned()
-            .collect()
-    };
-    let mut stages = stages_of(pipeline);
-    for repeat in pipeline
-        .get("repeat")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        stages.extend(stages_of(repeat));
-    }
-
-    let text = |stage: &toml::Value, key: &str| -> Result<String> {
-        Ok(stage
-            .get(key)
-            .and_then(toml::Value::as_str)
-            .with_context(|| format!("a pipeline stage has no `{key}`"))?
-            .to_string())
-    };
+    let manifest = PipelineManifest::parse(template).context("the pipeline template")?;
     // Which project runs each kind of stage.
     let mut project_of_shape = BTreeMap::new();
-    let mut projects = Vec::new();
-    for stage in &stages {
-        let project = PathBuf::from(text(stage, "project")?);
-        if !projects.contains(&project) {
-            projects.push(project.clone());
-        }
-        project_of_shape.insert(stage_shape(&text(stage, "name")?), project);
+    for (_, stage) in manifest.stage_decls() {
+        project_of_shape.insert(stage_shape(&stage.name), PathBuf::from(&stage.project));
     }
 
     let mut producers: BTreeMap<(PathBuf, String), BTreeSet<String>> = BTreeMap::new();
-    let mut externals: BTreeMap<(PathBuf, String), BTreeSet<String>> = BTreeMap::new();
-    for stage in &stages {
-        let project = PathBuf::from(text(stage, "project")?);
-        let inputs = stage.get("inputs").and_then(toml::Value::as_table);
-        for (param, binding) in inputs.into_iter().flatten() {
+    let mut fixed: BTreeMap<(PathBuf, String), BTreeSet<String>> = BTreeMap::new();
+    for (_, stage) in manifest.stage_decls() {
+        let project = PathBuf::from(&stage.project);
+        for (param, binding) in &stage.inputs {
             let key = (project.clone(), param.clone());
-            for source in ["from", "first"] {
-                let Some(producer) = binding.get(source).and_then(toml::Value::as_str) else {
-                    continue;
-                };
-                let producer_project =
-                    project_of_shape
-                        .get(&stage_shape(producer))
-                        .with_context(|| {
-                            format!("the pipeline template binds `{param}` from `{producer}`, which is no stage of it")
-                        })?;
-                producers
-                    .entry(key.clone())
-                    .or_default()
-                    .insert(project_name(producer_project)?);
-            }
-            if let Some(commitment) = binding
-                .get("external")
-                .and_then(|external| external.get("commitment"))
-                .and_then(toml::Value::as_str)
-            {
-                externals
-                    .entry(key)
-                    .or_default()
-                    .insert(commitment.to_string());
+            match binding {
+                BindingDecl::From { from, first } => {
+                    for producer in std::iter::once(from).chain(first) {
+                        let producer_project = project_of_shape
+                            .get(&stage_shape(producer))
+                            .with_context(|| {
+                                format!("the pipeline template binds `{param}` from `{producer}`, which is no stage of it")
+                            })?;
+                        producers
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(project_name(producer_project)?);
+                    }
+                }
+                BindingDecl::Input { input, .. } => {
+                    if let Some(values) = manifest.values.get(input) {
+                        fixed
+                            .entry(key)
+                            .or_default()
+                            .extend(values.iter().map(|value| value.commitment.clone()));
+                    }
+                }
             }
         }
     }
 
+    // Projects in the order the pins have always listed them, which a
+    // procedure's id is over: those of the stages outside any block, then
+    // those of the blocks' stages.
+    let mut projects: Vec<PathBuf> = Vec::new();
+    for outside in [true, false] {
+        for (block, stage) in manifest.stage_decls() {
+            let project = PathBuf::from(&stage.project);
+            if block.is_none() == outside && !projects.contains(&project) {
+                projects.push(project);
+            }
+        }
+    }
     Ok(projects
         .into_iter()
         .map(|project| {
@@ -434,7 +410,7 @@ pub fn pipeline_wiring(template: &str) -> Result<Vec<(PathBuf, Vec<PipedInput>)>
                 .map(|(key, producers)| PipedInput {
                     name: key.1.clone(),
                     producers: producers.iter().cloned().collect(),
-                    empty_values: externals
+                    empty_values: fixed
                         .get(key)
                         .map(|values| values.iter().cloned().collect())
                         .unwrap_or_default(),
@@ -445,79 +421,20 @@ pub fn pipeline_wiring(template: &str) -> Result<Vec<(PathBuf, Vec<PipedInput>)>
         .collect())
 }
 
-/// Where a model import's pipeline template points the files a run writes:
-/// a run's pipeline points them at the run's own.
-pub const RUN_PLACEHOLDER_DIR: &str = "run-prompt-placeholder/";
-
 /// The inputs a run gives each stage project a pipeline template names: those
-/// bound `{ run = ... }`, and those bound to an external or a pipeline input whose
-/// file is a run's placeholder (see [`RUN_PLACEHOLDER_DIR`]). Everything else
-/// a stage loads is an earlier output or model data.
+/// bound to a run input the template gives no value. Everything else a stage
+/// loads is an earlier output or what an import wrote once.
 pub fn pipeline_run_inputs(template: &str) -> Result<BTreeMap<PathBuf, BTreeSet<String>>> {
-    let document: toml::Value =
-        toml::from_str(template).context("the pipeline template is not valid TOML")?;
-    let pipeline = document
-        .get("pipeline")
-        .context("the pipeline template has no [pipeline] table")?;
-    let placeholder = |value: Option<&toml::Value>| {
-        value
-            .and_then(toml::Value::as_str)
-            .is_some_and(|path| path.contains(RUN_PLACEHOLDER_DIR))
-    };
-    // The pipeline inputs whose files a run writes, by name.
-    let run_pipeline_inputs: Vec<&String> = pipeline
-        .get("input")
-        .and_then(toml::Value::as_table)
-        .into_iter()
-        .flatten()
-        .filter(|(_, input)| placeholder(input.get("path")))
-        .map(|(name, _)| name)
-        .collect();
-    let stages_of = |table: &toml::Value| -> Vec<toml::Value> {
-        ["stage", "stages"]
-            .iter()
-            .filter_map(|key| table.get(*key).and_then(toml::Value::as_array))
-            .flatten()
-            .cloned()
-            .collect()
-    };
-    let mut stages = stages_of(pipeline);
-    for repeat in pipeline
-        .get("repeat")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        stages.extend(stages_of(repeat));
-    }
+    let manifest = PipelineManifest::parse(template).context("the pipeline template")?;
     let mut run_inputs: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
-    for stage in &stages {
-        let project = PathBuf::from(
-            stage
-                .get("project")
-                .and_then(toml::Value::as_str)
-                .context("a pipeline stage has no `project`")?,
-        );
-        let inputs = stage.get("inputs").and_then(toml::Value::as_table);
-        for (param, binding) in inputs.into_iter().flatten() {
-            let from_run = binding.get("run").is_some()
-                || placeholder(
-                    binding
-                        .get("external")
-                        .and_then(|external| external.get("path")),
-                )
-                || binding
-                    .get("input")
-                    .and_then(toml::Value::as_str)
-                    .is_some_and(|name| {
-                        run_pipeline_inputs.iter().any(|input| {
-                            name.strip_prefix(input.as_str())
-                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
-                        })
-                    });
-            if from_run {
+    for (_, stage) in manifest.stage_decls() {
+        for (param, binding) in &stage.inputs {
+            let BindingDecl::Input { input, .. } = binding else {
+                continue;
+            };
+            if !manifest.values.contains_key(input) {
                 run_inputs
-                    .entry(project.clone())
+                    .entry(PathBuf::from(&stage.project))
                     .or_default()
                     .insert(param.clone());
             }
@@ -527,97 +444,27 @@ pub fn pipeline_run_inputs(template: &str) -> Result<BTreeMap<PathBuf, BTreeSet<
 }
 
 /// The inputs each stage project a pipeline template names is given from fixed
-/// data, with every commitment the template binds each to: an external whose
-/// file is not a run's, or a pipeline input whose files are not a run's, which
-/// lists a commitment per layer. These are the model's data and whatever
-/// else an import writes once.
+/// data, with every commitment the template gives each: a run input whose
+/// values are in the template, one for a plain input and one per layer for a
+/// family. These are the model's data and whatever else an import writes
+/// once.
 pub fn pipeline_pinned_inputs(
     template: &str,
 ) -> Result<BTreeMap<PathBuf, BTreeMap<String, BTreeSet<String>>>> {
-    let document: toml::Value =
-        toml::from_str(template).context("the pipeline template is not valid TOML")?;
-    let pipeline = document
-        .get("pipeline")
-        .context("the pipeline template has no [pipeline] table")?;
-    let from_run = |value: Option<&toml::Value>| {
-        value
-            .and_then(toml::Value::as_str)
-            .is_some_and(|path| path.contains(RUN_PLACEHOLDER_DIR))
-    };
-    // The pipeline inputs whose files are fixed, each with its commitments.
-    let fixed_pipeline_inputs: Vec<(&String, Vec<String>)> = pipeline
-        .get("input")
-        .and_then(toml::Value::as_table)
-        .into_iter()
-        .flatten()
-        .filter(|(_, input)| !from_run(input.get("path")))
-        .map(|(name, input)| {
-            let commitments = input
-                .get("commitments")
-                .and_then(toml::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(toml::Value::as_str)
-                .map(String::from)
-                .collect();
-            (name, commitments)
-        })
-        .collect();
-    let stages_of = |table: &toml::Value| -> Vec<toml::Value> {
-        ["stage", "stages"]
-            .iter()
-            .filter_map(|key| table.get(*key).and_then(toml::Value::as_array))
-            .flatten()
-            .cloned()
-            .collect()
-    };
-    let mut stages = stages_of(pipeline);
-    for repeat in pipeline
-        .get("repeat")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        stages.extend(stages_of(repeat));
-    }
+    let manifest = PipelineManifest::parse(template).context("the pipeline template")?;
     let mut pinned: BTreeMap<PathBuf, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
-    for stage in &stages {
-        let project = PathBuf::from(
-            stage
-                .get("project")
-                .and_then(toml::Value::as_str)
-                .context("a pipeline stage has no `project`")?,
-        );
-        let inputs = stage.get("inputs").and_then(toml::Value::as_table);
-        for (param, binding) in inputs.into_iter().flatten() {
-            let mut values = Vec::new();
-            if let Some(external) = binding.get("external") {
-                if !from_run(external.get("path")) {
-                    values.extend(
-                        external
-                            .get("commitment")
-                            .and_then(toml::Value::as_str)
-                            .map(String::from),
-                    );
-                }
-            }
-            if let Some(name) = binding.get("input").and_then(toml::Value::as_str) {
-                for (input, commitments) in &fixed_pipeline_inputs {
-                    let named = name
-                        .strip_prefix(input.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'));
-                    if named {
-                        values.extend(commitments.iter().cloned());
-                    }
-                }
-            }
-            if !values.is_empty() {
+    for (_, stage) in manifest.stage_decls() {
+        for (param, binding) in &stage.inputs {
+            let BindingDecl::Input { input, .. } = binding else {
+                continue;
+            };
+            if let Some(values) = manifest.values.get(input) {
                 pinned
-                    .entry(project.clone())
+                    .entry(PathBuf::from(&stage.project))
                     .or_default()
                     .entry(param.clone())
                     .or_default()
-                    .extend(values);
+                    .extend(values.iter().map(|value| value.commitment.clone()));
             }
         }
     }

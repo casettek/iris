@@ -44,6 +44,7 @@
 
 mod checkpoints;
 mod dispute;
+pub mod stage_dispute;
 mod submission;
 
 pub use checkpoints::*;

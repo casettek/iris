@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::procedure_kind::ProcedureKind;
 
 pub const PREPARED_RUN_JSON: &str = "prepared_run.json";
-pub const PREPARED_RUN_VERSION: u32 = 22;
+pub const PREPARED_RUN_VERSION: u32 = 23;
 
 /// One inference of a prepared run: its model, and the prompt as that model's
 /// tokenizer prepares it.

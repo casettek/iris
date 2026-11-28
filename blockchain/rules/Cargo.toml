@@ -8,9 +8,10 @@ description = "What a claim, a challenge and a contract hold, and the contract's
 anyhow = "1.0"
 hex = "0.4"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
-raster-core = { path = "../../../raster/crates/raster-core" }
+raster-core = { path = "../../../raster/crates/raster-core", features = ["pipeline-structure"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_bytes = "0.11"
 sha2 = "0.10"
 toml = "0.8"
 

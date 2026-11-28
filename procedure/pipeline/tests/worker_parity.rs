@@ -85,6 +85,52 @@ struct Fixture {
     base: PathBuf,
     stages: Vec<(String, String)>,
 }
+/// The stages as a pipeline Raster reads. Each file a stage states inline is
+/// declared as a run input of its own and given in an `[input.<name>]` table
+/// after the stages, and the last stage is the pipeline's result.
+fn as_pipeline(text: &str) -> String {
+    let mut files: Vec<(String, String, String)> = Vec::new();
+    let mut result = String::new();
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if let Some(name) = line.trim().strip_prefix("name = ") {
+            result = name.to_string();
+        }
+        let Some((param, binding)) = line.split_once(" = { external = ") else {
+            lines.push(line.to_string());
+            continue;
+        };
+        let stated: toml::Value = format!("value = {{ external = {binding}").parse().unwrap();
+        let field = |key: &str| {
+            stated["value"]["external"][key]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let file = (field("path"), field("index_path"), field("commitment"));
+        let at = files
+            .iter()
+            .position(|known| *known == file)
+            .unwrap_or_else(|| {
+                files.push(file);
+                files.len() - 1
+            });
+        lines.push(format!("{param} = {{ input = \"value_{at}\" }}"));
+    }
+    let mut out = lines.join("\n") + "\n";
+    let declarations: String = (0..files.len())
+        .map(|at| format!("\n[pipeline.input.value_{at}]\n"))
+        .collect();
+    let stages = out.find("\n[[pipeline.").unwrap();
+    out.insert_str(stages, &format!("result = {result}\n{declarations}"));
+    for (at, (path, index_path, commitment)) in files.iter().enumerate() {
+        out.push_str(&format!(
+            "\n[input.value_{at}]\npath = {path:?}\nindex_path = {index_path:?}\ncommitment = {commitment:?}\n"
+        ));
+    }
+    out
+}
+
 impl Fixture {
     fn new() -> Self {
         let base = std::env::temp_dir().join(format!(
@@ -101,6 +147,9 @@ impl Fixture {
             stages: Vec::new(),
         }
     }
+    /// A value written to a file, as the binding that states the file. The
+    /// stages are written with these, and [`as_pipeline`] names each stated
+    /// file as a run input, which is how Raster's manifest gives a stage one.
     fn external<T: Serialize>(&self, name: &str, value: &T) -> String {
         raster::init();
         let (data, index, commitment) = raster::encode_raster_value(value).unwrap();
@@ -404,7 +453,7 @@ impl Fixture {
                 ],
             );
         }
-        fs::write(self.base.join("Raster.toml"), text).unwrap();
+        fs::write(self.base.join("Raster.toml"), as_pipeline(&text)).unwrap();
     }
     fn run(&self, budget: usize, workers: usize, subprocess: bool) -> PathBuf {
         self.run_mode(budget, workers, subprocess, "selective")

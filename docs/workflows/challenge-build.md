@@ -16,11 +16,11 @@ just challenge \
 Flow:
 
 1. Load the claimed `checkpoints.txt` and use `claim_bundle.json` only as today's local carrier for `prepared_run.json`.
-2. Verify the frozen run manifest's hash, then prepare the challenger's own run: the claim's prompt, `raw_prompt`, `max_new_tokens` and claimed ids, on the models `--specification` (default: `specification.toml`) names. Run the checkpointed pipeline executor on that manifest. The prompt and token count are the claim's, whatever the challenger's specification and any case beside it say.
+2. Verify the hash the claim fixed of its run's manifest and inputs file, then prepare the challenger's own run: the claim's prompt, `raw_prompt`, `max_new_tokens` and claimed ids, on the models `--specification` (default: `specification.toml`) names. Run the checkpointed pipeline executor on that manifest. The prompt and token count are the claim's, whatever the challenger's specification and any case beside it say.
 3. After each recomputed checkpoint, hash the verifier's local checkpoint record and compare it to the claimed hash at the same index.
 4. If no divergence exists, report the claimed and recomputed traces.
 5. If a divergence exists, seed a replay directory with all prior recomputed stages.
-6. Run `cargo raster pipeline run --stage <stage>` for the divergent stage.
+6. Run `cargo raster pipeline run --stage <stage>` for the divergent stage. Raster re-runs a stage of a pipeline it has pinned, inside a directory that records the run, so the pipeline is locked first (`cargo raster pipeline lock`) and the run's claim as Raster writes one (`pipeline-claim`) is put in the replay directory, built from the checkpoints this run made.
 7. Compare the Raster replay checkpoint with the native recomputed checkpoint. The stage name, input commitment, output structural commitment, and output SHA-256 must all match, yielding the same checkpoint hash.
 8. Write the challenge artifacts only after that parity check passes. A mismatch fails challenge construction with a native/Raster parity error identifying the stage, differing field, and both values. The replay files remain available for debugging.
 

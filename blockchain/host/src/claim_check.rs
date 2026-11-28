@@ -28,7 +28,7 @@ use procedure_definition::{
 };
 use procedure_prepare::procedure::procedure_of;
 pub use procedure_prepare::procedure::{run_pins, spec_procedure};
-use raster::core::pipeline::PipelineCommitment;
+use raster::core::pipeline_structure::commitment::PipelineClaim;
 
 #[derive(Debug, Clone)]
 pub struct ClaimCheckOptions {
@@ -226,11 +226,12 @@ pub fn check_claim(options: ClaimCheckOptions) -> Result<ClaimCheckReport> {
     let mut report = check_claim_dir(&contract, unregistered, &submission_path, &availability)?;
 
     if let Some(raster_run) = options.raster_run {
-        let commitment_path = absolute(&options.base_dir, &raster_run).join("pipeline-commitment");
-        let commitment = fs::read(&commitment_path)
-            .with_context(|| format!("failed to read {}", commitment_path.display()))?;
-        let pipeline: PipelineCommitment = postcard::from_bytes(&commitment)
-            .with_context(|| format!("failed to parse {}", commitment_path.display()))?;
+        let claim_path = absolute(&options.base_dir, &raster_run)
+            .join(procedure_definition::RASTER_PIPELINE_CLAIM);
+        let claim = fs::read(&claim_path)
+            .with_context(|| format!("failed to read {}", claim_path.display()))?;
+        let pipeline: PipelineClaim = postcard::from_bytes(&claim)
+            .with_context(|| format!("failed to parse {}", claim_path.display()))?;
         report.lines.push(CheckLine {
             check: "every checkpoint is the boundary the Raster run committed",
             rejection: raster_boundary_mismatch(&claim_list(&submission_path)?, &pipeline),
@@ -596,7 +597,7 @@ pub fn challenge_submission(
 
 /// The checks a contract makes when a challenge arrives, before any replay:
 /// it is about a checkpoint the claim lists, at a stage that names an
-/// approved program, Raster admits it, and its trace body is posted for the
+/// approved program, it is admitted on its own bytes, and its trace body is posted for the
 /// whole time a defender has to answer.
 pub fn check_challenge(
     procedure: &Procedure,
@@ -655,10 +656,8 @@ pub fn check_challenge(
         .then(|| String::from("the challenge's pipeline commitment is not this checkpoint's")),
     });
     lines.push(CheckLine {
-        check: "challenge: Raster admits it",
-        rejection: raster_prover::challenge::verify_challenge(&submission.challenge)
-            .err()
-            .map(|refusal| format!("{refusal:?}")),
+        check: "challenge: admitted on its own bytes",
+        rejection: crate::stage_challenge::verify_challenge(&submission.challenge).err(),
     });
     lines.push(CheckLine {
         check:

@@ -5,56 +5,38 @@ use super::*;
 #[test]
 fn a_checkpoint_is_the_boundary_a_raster_run_commits() {
     let list = Claim::honest().list;
+    use raster_core::pipeline_structure::commitment::{PipelineClaim, StageCheckpoint};
     let stage = |checkpoint: &Checkpoint| StageCheckpoint {
         name: checkpoint.stage.clone(),
         program_commitment: hex::decode(&checkpoint.program_commitment).unwrap(),
         input_manifest_commitment: hex::decode(&checkpoint.input_commitment).unwrap(),
-        input_bindings: checkpoint
-            .input_sources
-            .iter()
-            .map(|(input, index)| {
-                (
-                    input.clone(),
-                    InputBindingSource::Piped {
-                        stage: *index as usize,
-                    },
-                )
-            })
-            .chain([(String::from("layer"), InputBindingSource::External)])
-            .collect(),
         output_payload_commitment: hex::decode(&checkpoint.output_sha256).unwrap(),
         output_structural_commitment: hex::decode(&checkpoint.output_commitment).unwrap(),
     };
-    let pipeline = |stages: Vec<StageCheckpoint>| PipelineCommitment {
-        stages,
-        shape: PipelineShape {
-            spec_digest: vec![9; 32],
-            repeats: Vec::new(),
-        },
+    let pipeline = |stages: Vec<StageCheckpoint>| {
+        let last = stages.len() as u32 - 1;
+        PipelineClaim::new([9; 32], Default::default(), Vec::new(), last, stages).unwrap()
     };
     let raster = pipeline(list.checkpoints.iter().map(stage).collect());
     assert_eq!(raster_boundary_mismatch(&list, &raster), None);
 
     let mut other_program = raster.clone();
-    other_program.stages[2].program_commitment = vec![3; 32];
+    other_program.checkpoints[2].program_commitment = vec![3; 32];
     assert!(raster_boundary_mismatch(&list, &other_program)
         .unwrap()
         .contains("stage 2 (check_c0): the checkpoint's program"));
 
     let mut other_input = raster.clone();
-    other_input.stages[0].input_manifest_commitment = vec![3; 32];
+    other_input.checkpoints[0].input_manifest_commitment = vec![3; 32];
     assert!(raster_boundary_mismatch(&list, &other_input)
         .unwrap()
         .contains("input manifest commitment"));
 
-    let mut other_producer = raster.clone();
-    other_producer.stages[2].input_bindings.insert(
-        String::from("activations"),
-        InputBindingSource::Piped { stage: 0 },
-    );
-    assert!(raster_boundary_mismatch(&list, &other_producer)
+    let mut other_output = raster.clone();
+    other_output.checkpoints[1].output_payload_commitment = vec![3; 32];
+    assert!(raster_boundary_mismatch(&list, &other_output)
         .unwrap()
-        .contains("producers"));
+        .contains("output hash"));
 
     let shorter = pipeline(vec![stage(&list.checkpoints[0])]);
     assert!(raster_boundary_mismatch(&list, &shorter)

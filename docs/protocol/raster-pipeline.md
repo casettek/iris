@@ -13,7 +13,8 @@ model import
 
 claim build
   -> the procedure kind's pipeline template: source stage, the model's segment, result stage
-  -> the run's Raster.toml
+  -> the run's Raster.toml, the same for every run of the procedure
+  -> the run's Raster.inputs.toml: every input's file and commitment
 ```
 
 Stage outputs are linked by structural commitment, not Rust type name. Boundary structs that cross stage edges therefore need to stay field-for-field compatible between producer and consumer crates.
@@ -194,10 +195,13 @@ count and the output fault are all zero and the prompt is complete. The host
 computes none of this either: `challenge build` and `claim build` reject a record
 whose flag is not set.
 
-The repeat counts, the last prompt range's index, the text, configuration and
-stage schedule, and the per-range externals (`marks_{j}`, `claimed_{k}`) are filled in by run preparation
-into the frozen run
-manifest.
+The manifest holds nothing of a run. A block's count is the length of a run
+input (`count = { len = "prompt_text" }`), and the last prompt range is
+`{last(prompt_text)}`, so one manifest is every run of a procedure and Raster
+pins it as one structure. The text, the configuration and stage schedule, and
+the per-range values (`marks_{j}`, `claimed_{k}`) are the run's: run
+preparation writes them, with the model's own, into the run's inputs file. A
+claim fixes both files with one hash.
 
 ### What the first range starts from
 

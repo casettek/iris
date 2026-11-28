@@ -347,18 +347,28 @@ impl Shape {
         let mut pipeline: Option<String> = None;
         let mut inputs = String::new();
         let mut stages = String::new();
+        let mut values = String::new();
         for (position, step) in self.steps.iter().enumerate() {
             let Some(inference) = self.inference_at(position) else {
                 stages.push_str(&self.stage_of(position, step, &stages_dir));
+                // What a run gives the stage is a run input of the pipeline.
+                let program = step.program.expect("held when the shape was read");
+                for (_, file) in program.run_inputs {
+                    inputs.push_str(&format!("\n[pipeline.input.{file}]\n"));
+                }
                 continue;
             };
             let label = self.label(inference);
             let segment = labelled(segments[inference], &label);
-            // A segment is its tables up to the first stage or repeat, then those.
+            // A segment is its tables up to the first stage or repeat, then
+            // those, then the values its import gives.
             let cut = segment
                 .find("\n[[pipeline.")
                 .context("the pipeline template of a model import has no stages")?;
             let (head, body) = segment.split_at(cut);
+            let (body, segment_values) =
+                body.split_at(body.find("\n[input.").unwrap_or(body.len()));
+            values.push_str(segment_values);
             let at = head.find("\n[pipeline.input.").unwrap_or(head.len());
             let (table, segment_inputs) = head.split_at(at);
             // The pipeline is named as the first import names it.
@@ -399,7 +409,16 @@ impl Shape {
                 "the pipeline template of a model import gives its first bind {rebound} sources"
             );
         }
-        Ok(format!("{}{inputs}{stages}", pipeline.unwrap_or_default()))
+        // The pipeline's result is its last step's: every run of the
+        // procedure ends there.
+        let result = self.output_of(self.steps.len() - 1);
+        let mut pipeline = pipeline.unwrap_or_default();
+        if !pipeline.ends_with('\n') {
+            pipeline.push('\n');
+        }
+        Ok(format!(
+            "{pipeline}result = {result:?}\n{inputs}{stages}{values}"
+        ))
     }
 
     /// The one stage of a step whose kind declares its programs: its project,
@@ -433,16 +452,16 @@ fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
         .join(", ")
 }
 
-/// The last check of the inference with this label, as a template names it
-/// before a run knows how many claimed ranges it has.
+/// The last check of the inference with this label: the check of the last
+/// claimed range, whichever a run's is.
 fn last_check(label: &str) -> String {
-    format!("{label}check_c@{label}LAST_CLAIMED_RANGE@")
+    format!("{label}check_c{{last({label}claimed_ids)}}")
 }
 
-/// An input a run fills in when it renders its pipeline. Not a binding Raster
-/// reads: a template that still holds one is not a pipeline yet.
+/// An input a run gives: a run input of the pipeline, named as the run's
+/// file is.
 fn run_input(param: &str, file: &str) -> String {
-    format!("inputs.{param} = {{ run = \"{file}\" }}\n")
+    format!("inputs.{param} = {{ input = \"{file}\" }}\n")
 }
 
 fn project_line(stages_dir: &str, program: &str) -> String {
@@ -470,9 +489,9 @@ fn stage_projects_dir(segment: &str) -> Result<String> {
         .unwrap_or_default())
 }
 
-/// One segment with every name that is its own given the label: its pipeline
-/// inputs, its stages and repeats, what its stages take from each other, and
-/// the marks a run replaces with its range counts.
+/// One segment with every name that is its own given the label: its run
+/// inputs and their values, its stages and repeats, what its stages take from
+/// each other, and the inputs its counts and last ranges are read from.
 fn labelled(segment: &str, label: &str) -> String {
     if label.is_empty() {
         return segment.to_string();
@@ -487,6 +506,10 @@ fn labelled(segment: &str, label: &str) -> String {
         }
         let mut line = if let Some(name) = trimmed.strip_prefix("[pipeline.input.") {
             format!("{indent}[pipeline.input.{label}{name}")
+        } else if let Some(name) = trimmed.strip_prefix("[input.") {
+            format!("{indent}[input.{label}{name}")
+        } else if trimmed.starts_with("count = {") {
+            line.replace("len = \"", &format!("len = \"{label}"))
         } else if table != "[pipeline]" && trimmed.starts_with("name = \"") {
             format!(
                 "{indent}{}",
@@ -501,9 +524,7 @@ fn labelled(segment: &str, label: &str) -> String {
         } else {
             line.to_string()
         };
-        for mark in ["LAST_PROMPT_RANGE", "LAST_CLAIMED_RANGE"] {
-            line = line.replace(&format!("@{mark}@"), &format!("@{label}{mark}@"));
-        }
+        line = line.replace("{last(", &format!("{{last({label}"));
         out.push(line);
     }
     out.push(String::new());
@@ -521,33 +542,54 @@ name = "iwebs"
 version = "0.1.0"
 
 [pipeline.input.prompt_text]
-index = "j"
-path = "target/iwebs/run-prompt-placeholder/text_{j}.rastered"
-commitments = []
+max_len = 8
+
+[pipeline.input.claimed_ids]
+max_len = 8
+
+[pipeline.input.no_source]
 
 [[pipeline.stage]]
 name = "prompt_bind_p0"
 project = "raster-stages/prompt-bind"
-inputs.text = { input = "prompt_text_0" }
-inputs.source = { external = { path = "model/no_source.rastered", index_path = "model/no_source.rindex", commitment = "n0" } }
+inputs.text = { input = "prompt_text", index = "0" }
+inputs.source = { input = "no_source" }
 
 [[pipeline.repeat]]
 name = "prompt"
 index = "j"
 start = 1
-count = 0
+count = { len = "prompt_text" }
 
   [[pipeline.repeat.stage]]
 name = "prompt_bind_p{j}"
 project = "raster-stages/prompt-bind"
-inputs.text = { input = "prompt_text_{j}" }
-inputs.source = { external = { path = "model/no_source.rastered", index_path = "model/no_source.rindex", commitment = "n0" } }
+inputs.text = { input = "prompt_text", index = "{j}" }
+inputs.source = { input = "no_source" }
 inputs.previous = { from = "prompt_bind_p{j-1}", first = "prompt_bind_p0" }
 
 [[pipeline.stage]]
 name = "check_c0"
 project = "raster-stages/sequence-check"
-inputs.prompt = { from = "prompt_bind_p@LAST_PROMPT_RANGE@" }
+inputs.prompt = { from = "prompt_bind_p{last(prompt_text)}" }
+inputs.claimed = { input = "claimed_ids", index = "0" }
+
+[[pipeline.repeat]]
+name = "claimed"
+index = "k"
+start = 1
+count = { len = "claimed_ids" }
+
+  [[pipeline.repeat.stage]]
+name = "check_c{k}"
+project = "raster-stages/sequence-check"
+inputs.prompt = { from = "prompt_bind_p{last(prompt_text)}" }
+inputs.claimed = { input = "claimed_ids", index = "{k}" }
+
+[input.no_source]
+path = "model/no_source.rastered"
+index_path = "model/no_source.rindex"
+commitment = "n0"
 "#;
 
     const SOURCE: &str =
@@ -566,6 +608,21 @@ inputs.prompt = { from = "prompt_bind_p@LAST_PROMPT_RANGE@" }
                 ""
             }
         )
+    }
+
+    /// The stages a template runs on prompts of two ranges and outputs of
+    /// one, with what each is bound to.
+    pub(crate) fn expanded(template: &str) -> Vec<crate::pipeline_manifest::ManifestStage> {
+        let manifest = crate::pipeline_manifest::PipelineManifest::parse(template).unwrap();
+        let lens = manifest
+            .inputs
+            .keys()
+            .map(|name| {
+                let len = if name.ends_with("prompt_text") { 2 } else { 1 };
+                (name.clone(), len)
+            })
+            .collect();
+        manifest.expand(&lens).unwrap()
     }
 
     fn refusal(text: &str) -> String {
@@ -594,11 +651,39 @@ inputs.prompt = { from = "prompt_bind_p@LAST_PROMPT_RANGE@" }
         let text = format!("{}{RESULT}", inference("only", false));
         let shape = Shape::parse("tried", &text).unwrap();
         let template = shape.pipeline_template(&[PART]).unwrap();
-        let expected = PART.to_string()
-            + "\n[[pipeline.stage]]\nname = \"result\"\nproject = \"raster-stages/claim-result\"\n\
-               inputs.check = { from = \"check_c@LAST_CLAIMED_RANGE@\" }\n\
-               inputs.forms = { run = \"result_forms\" }\n";
-        assert_eq!(template, expected);
+        use crate::pipeline_manifest::{ManifestInput, PipelineManifest};
+        let manifest = PipelineManifest::parse(&template).unwrap();
+        assert_eq!(manifest.result.as_deref(), Some("result"));
+        // The import's value comes with its segment, and what the result is
+        // given is the run's.
+        assert_eq!(manifest.values["no_source"][0].commitment, "n0");
+        assert!(manifest.inputs.contains_key("result_forms"));
+        assert!(!manifest.values.contains_key("result_forms"));
+        let stages = expanded(&template);
+        let names: Vec<&str> = stages.iter().map(|stage| stage.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["prompt_bind_p0", "prompt_bind_p1", "check_c0", "result"]
+        );
+        let constant = ManifestInput::Input {
+            input: "no_source".to_string(),
+            index: 0,
+        };
+        assert_eq!(stages[0].inputs["source"], constant);
+        assert_eq!(stages[1].inputs["source"], constant);
+        let result = &stages[3];
+        assert_eq!(result.project, "raster-stages/claim-result");
+        assert_eq!(
+            result.inputs["check"],
+            ManifestInput::From("check_c0".to_string())
+        );
+        assert_eq!(
+            result.inputs["forms"],
+            ManifestInput::Input {
+                input: "result_forms".to_string(),
+                index: 0
+            }
+        );
     }
 
     #[test]
@@ -745,7 +830,24 @@ inputs.prompt = { from = "prompt_bind_p@LAST_PROMPT_RANGE@" }
         let inputs = pipeline["pipeline"]["input"].as_table().unwrap();
         assert_eq!(
             inputs.keys().collect::<Vec<_>>(),
-            ["m0_prompt_text", "m1_prompt_text"]
+            [
+                "m0_claimed_ids",
+                "m0_no_source",
+                "m0_prompt_text",
+                "m1_claimed_ids",
+                "m1_no_source",
+                "m1_prompt_text",
+                "result_forms",
+                "source_documents",
+                "source_recipe",
+                "source_signer",
+            ]
+        );
+        // Each inference's values are under its own names too.
+        let values = pipeline["input"].as_table().unwrap();
+        assert_eq!(
+            values.keys().collect::<Vec<_>>(),
+            ["m0_no_source", "m1_no_source"]
         );
 
         // Every stage and repeat has its own name, and whatever a stage takes
@@ -767,10 +869,14 @@ inputs.prompt = { from = "prompt_bind_p@LAST_PROMPT_RANGE@" }
             names,
             [
                 "m0_check_c0",
+                "m0_check_c{k}",
+                "m0_claimed",
                 "m0_prompt",
                 "m0_prompt_bind_p0",
                 "m0_prompt_bind_p{j}",
                 "m1_check_c0",
+                "m1_check_c{k}",
+                "m1_claimed",
                 "m1_prompt",
                 "m1_prompt_bind_p0",
                 "m1_prompt_bind_p{j}",
@@ -786,18 +892,25 @@ inputs.prompt = { from = "prompt_bind_p@LAST_PROMPT_RANGE@" }
             assert_eq!(bind["inputs"]["source"]["from"].as_str(), Some("source"));
             assert_eq!(
                 bind["inputs"]["text"]["input"].as_str(),
-                Some(format!("{label}prompt_text_0").as_str())
+                Some(format!("{label}prompt_text").as_str())
             );
+            assert!(template.contains(&format!("count = {{ len = \"{label}prompt_text\" }}")));
             assert!(template.contains(&format!(
                 "inputs.previous = {{ from = \"{label}prompt_bind_p{{j-1}}\", first = \"{label}prompt_bind_p0\" }}"
             )));
             assert!(template.contains(&format!(
-                "inputs.prompt = {{ from = \"{label}prompt_bind_p@{label}LAST_PROMPT_RANGE@\" }}"
+                "inputs.prompt = {{ from = \"{label}prompt_bind_p{{last({label}prompt_text)}}\" }}"
             )));
         }
-        // The first inference's stages all come before the second's.
-        assert!(
-            template.find("m0_check_c0").unwrap() < template.find("m1_prompt_bind_p0").unwrap()
+        // The first inference's stages all come before the second's, and the
+        // result reads the last check of each.
+        let stages = expanded(&template);
+        let at = |name: &str| stages.iter().position(|stage| stage.name == name).unwrap();
+        assert!(at("m0_check_c0") < at("m1_prompt_bind_p0"));
+        assert_eq!(at("result"), stages.len() - 1);
+        assert_eq!(
+            stages[at("m1_check_c0")].inputs["prompt"],
+            crate::pipeline_manifest::ManifestInput::From("m1_prompt_bind_p1".to_string())
         );
     }
 
@@ -847,12 +960,14 @@ inputs.prompt = { from = "prompt_bind_p@LAST_PROMPT_RANGE@" }
         );
         assert_eq!(
             relay["inputs"]["check"]["from"].as_str(),
-            Some("m0_check_c@m0_LAST_CLAIMED_RANGE@")
+            Some("m0_check_c{last(m0_claimed_ids)}")
         );
         assert_eq!(
-            relay["inputs"]["recipe"]["run"].as_str(),
+            relay["inputs"]["recipe"]["input"].as_str(),
             Some("relay_recipe")
         );
+        assert!(pipeline["pipeline"]["input"].get("relay_recipe").is_some());
+        assert_eq!(pipeline["pipeline"]["result"].as_str(), Some("result"));
         // The first inference's first bind takes the run's source, and the
         // second's takes the relay's record.
         assert_eq!(
@@ -865,7 +980,7 @@ inputs.prompt = { from = "prompt_bind_p@LAST_PROMPT_RANGE@" }
         );
         assert_eq!(
             stages[6]["inputs"]["check"]["from"].as_str(),
-            Some("m1_check_c@m1_LAST_CLAIMED_RANGE@")
+            Some("m1_check_c{last(m1_claimed_ids)}")
         );
     }
 }

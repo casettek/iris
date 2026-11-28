@@ -141,12 +141,7 @@ pub(super) fn run_relay_scenario(
     // Through Raster, and every boundary against the native run's.
     let raster_dir = dir.join("raster");
     fs::create_dir(&raster_dir)?;
-    let mut raster_run = command(raster, root);
-    raster_run
-        .args(["raster", "pipeline", "run"])
-        .arg(manifest)
-        .args(["--no-auth", "--run"])
-        .arg(&raster_dir);
+    let raster_run = super::raster_pipeline_run(raster, root, manifest, &raster_dir)?;
     logged(raster_run, &dir.join("raster.log")).context("pipeline-raster execution")?;
     let order = procedure_definition::read_stage_order(&built.pipeline_dir)?
         .context("native pipeline recorded no stage inventory")?;

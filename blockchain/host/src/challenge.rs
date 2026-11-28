@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,12 +13,13 @@ use blockchain_rules::{
     read_challenge_bundle, read_claim_bundle, write_challenge_artifacts, ChallengeBundle,
     ChallengeSourcePath, ReplayPackage,
 };
-use inference_manifest::verify_file_sha256;
+use procedure_definition::pipeline_manifest::{self, PipelineManifest};
 use procedure_definition::{
     checkpoint_hashes, read_checkpoint_hashes, read_checkpoint_list,
     write_checkpoint_list_artifact, Case, CheckpointList, Divergence, PreparedRun, Specification,
     CASE_TOML,
 };
+use raster_core::pipeline_structure::commitment::{PipelineClaim, StageCheckpoint};
 use raster_runtime::{read_raster_artifact_from_bytes, ReadLimits};
 
 use crate::raster_json::value_json;
@@ -236,6 +238,7 @@ pub fn build_challenge(options: ChallengeBuildOptions) -> Result<ChallengeBuildR
     let replay_package = run_raster_replay(
         &options.base_dir,
         &manifest_path,
+        &recomputed_list,
         &replay_run_dir,
         &divergence.stage,
     )?;
@@ -332,8 +335,13 @@ fn arrange_posted_claim(
         );
     }
     let manifest_path = run_manifest_path.with_file_name(crate::arrangement::ARRANGED_MANIFEST);
-    fs::write(&manifest_path, &arranged.manifest)
-        .with_context(|| format!("failed to write {}", manifest_path.display()))?;
+    let inputs_path = procedure_definition::pipeline_manifest::inputs_path(&manifest_path);
+    for (path, text) in [
+        (&manifest_path, &arranged.manifest),
+        (&inputs_path, &arranged.inputs),
+    ] {
+        fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))?;
+    }
     Ok(PostedClaim {
         list,
         manifest_path,
@@ -512,39 +520,30 @@ fn rebuild_teacher_forced_run(
     Ok(rebuilt)
 }
 
-/// The claimed ids a frozen run manifest binds for the inference with this
-/// label, checked against its commitments.
+/// The claimed ids a frozen run binds for the inference with this label,
+/// read from its inputs file and checked against its commitments.
 fn frozen_claimed_ids(manifest_path: &Path, label: &str) -> Result<Vec<u32>> {
     let input_name = format!("{label}claimed_ids");
-    let manifest: toml::Value = toml::from_str(
-        &fs::read_to_string(manifest_path)
-            .with_context(|| format!("failed to read {}", manifest_path.display()))?,
-    )
-    .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
-    let input = &manifest["pipeline"]["input"][input_name.as_str()];
-    let path_of = |key: &str, index: usize| -> Result<PathBuf> {
-        let pattern = input
-            .get(key)
-            .and_then(toml::Value::as_str)
-            .with_context(|| format!("frozen run manifest has no claimed_ids {key}"))?;
-        Ok(PathBuf::from(pattern.replace("{k}", &index.to_string())))
-    };
+    let values = procedure_definition::pipeline_manifest::read_inputs(manifest_path)?;
+    let ranges = values
+        .get(&input_name)
+        .with_context(|| format!("the frozen run gives no {input_name}"))?;
     let mut ids = Vec::new();
-    for (index, commitment) in bound_commitments(manifest_path, &input_name)?
-        .iter()
-        .enumerate()
-    {
-        let path = path_of("path", index)?;
+    for range in ranges {
+        let path = PathBuf::from(&range.path);
         let bytes =
             fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
-        let index_path = path_of("index_path", index)?;
+        let index_path = match &range.index_path {
+            Some(index_path) => PathBuf::from(index_path),
+            None => path.with_extension("rindex"),
+        };
         let raster_index = fs::read(&index_path)
             .with_context(|| format!("failed to read {}", index_path.display()))?;
         let artifact =
             read_raster_artifact_from_bytes(&bytes, &raster_index, &ReadLimits::unbounded())?;
-        if !artifact.roots_agree() || &artifact.structural_root != commitment {
+        if !artifact.roots_agree() || artifact.structural_root != range.commitment {
             bail!(
-                "{} is not the claimed range the frozen run manifest commits to",
+                "{} is not the claimed range the frozen run commits to",
                 path.display()
             );
         }
@@ -636,23 +635,19 @@ fn verify_prepared_run(prepared: &PreparedRun) -> Result<()> {
         .run_manifest_sha256
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("prepared run has no run_manifest_sha256"))?;
-    verify_file_sha256(manifest_path, manifest_sha256, "frozen run manifest")
+    verify_run_pipeline_sha256(manifest_path, manifest_sha256)
 }
 
-/// The commitments an indexed `[pipeline.input.<name>]` table binds, in order.
-fn bound_commitments(manifest_path: &Path, name: &str) -> Result<Vec<String>> {
-    let manifest: toml::Value = toml::from_str(
-        &fs::read_to_string(manifest_path)
-            .with_context(|| format!("failed to read {}", manifest_path.display()))?,
-    )
-    .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
-    manifest["pipeline"]["input"][name]["commitments"]
-        .as_array()
-        .with_context(|| format!("frozen run manifest has no {name} commitments"))?
-        .iter()
-        .map(|value| value.as_str().map(str::to_string))
-        .collect::<Option<Vec<_>>>()
-        .with_context(|| format!("{name} commitments are not strings"))
+/// Hold a frozen run's pipeline, its manifest and its inputs file, to the
+/// hash the claim fixed of them.
+pub(crate) fn verify_run_pipeline_sha256(manifest_path: &Path, expected: &str) -> Result<()> {
+    let found = procedure_definition::pipeline_manifest::run_pipeline_files_sha256(manifest_path)?;
+    ensure!(
+        found == expected,
+        "frozen run pipeline hash mismatch for {}: expected {expected}, found {found}",
+        manifest_path.display()
+    );
+    Ok(())
 }
 
 /// Why a claim whose every checkpoint matched is still rejected, if it is.
@@ -759,14 +754,96 @@ fn resolve_bundle_path(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// The claim a Raster run of this pipeline over these checkpoints would have
+/// written: the header over the run's input values and the checkpoints.
+///
+/// Raster re-runs one stage only inside a directory that records the run it
+/// is a stage of, and places the stage by that record: the structure, the
+/// input values and nothing else of it. The structure digest is derived here
+/// from the manifest and the stage projects' locks, and Raster holds it to
+/// the one it pins itself.
+pub fn raster_claim(manifest_path: &Path, list: &CheckpointList) -> Result<PipelineClaim> {
+    let text = fs::read_to_string(manifest_path)
+        .with_context(|| format!("failed to read {}", manifest_path.display()))?;
+    let manifest = PipelineManifest::parse(&text)
+        .with_context(|| format!("failed to read the pipeline of {}", manifest_path.display()))?;
+    let base_dir = manifest_path.parent().unwrap_or(Path::new("."));
+    let hash = |text: &str, what: &str| -> Result<[u8; 32]> {
+        hex::decode(text)
+            .ok()
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+            .with_context(|| format!("{what} `{text}` is not a 32-byte hash"))
+    };
+    let mut inputs = BTreeMap::new();
+    for (name, values) in pipeline_manifest::read_inputs(manifest_path)? {
+        let commitments = values
+            .iter()
+            .map(|value| hash(&value.commitment, "an input commitment"))
+            .collect::<Result<Vec<_>>>()?;
+        inputs.insert(name, commitments);
+    }
+    let checkpoints = list
+        .checkpoints
+        .iter()
+        .map(|checkpoint| {
+            Ok(StageCheckpoint {
+                name: checkpoint.stage.clone(),
+                program_commitment: hash(&checkpoint.program_commitment, "a program")?.to_vec(),
+                input_manifest_commitment: hash(&checkpoint.input_commitment, "an input list")?
+                    .to_vec(),
+                output_payload_commitment: hash(&checkpoint.output_sha256, "an output hash")?
+                    .to_vec(),
+                output_structural_commitment: hash(&checkpoint.output_commitment, "an output")?
+                    .to_vec(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let last = u32::try_from(checkpoints.len())
+        .ok()
+        .and_then(|count| count.checked_sub(1))
+        .context("a run with no checkpoint has no claim")?;
+    PipelineClaim::new(
+        manifest.structure_digest(base_dir)?,
+        inputs,
+        Vec::new(),
+        last,
+        checkpoints,
+    )
+    .context("the run's last checkpoint is its result")
+}
+
 fn run_raster_replay(
     base_dir: &Path,
     manifest_path: &Path,
+    list: &CheckpointList,
     replay_run_dir: &Path,
     stage: &str,
 ) -> Result<ReplayPackage> {
     fs::create_dir_all(replay_run_dir)
         .with_context(|| format!("failed to create {}", replay_run_dir.display()))?;
+    // Raster runs a pipeline it has pinned, and re-runs a stage in a
+    // directory that records the run.
+    let locked = Command::new("cargo")
+        .current_dir(base_dir)
+        .args(["raster", "pipeline", "lock"])
+        .arg(manifest_path)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .context("failed to start `cargo raster pipeline lock`")?;
+    if !locked.success() {
+        bail!(
+            "Raster could not pin the pipeline of {} ({locked})",
+            manifest_path.display()
+        );
+    }
+    let claim_path = replay_run_dir.join(procedure_definition::RASTER_PIPELINE_CLAIM);
+    fs::write(
+        &claim_path,
+        postcard::to_allocvec(&raster_claim(manifest_path, list)?)
+            .context("failed to encode the run's claim")?,
+    )
+    .with_context(|| format!("failed to write {}", claim_path.display()))?;
     let status = Command::new("cargo")
         .current_dir(base_dir)
         .args([
@@ -1067,6 +1144,7 @@ mod tests {
         let run_manifest = base.join("runs").join("Raster.toml");
         fs::create_dir_all(run_manifest.parent().unwrap()).unwrap();
         fs::write(&run_manifest, b"[pipeline]\nname = \"test\"\n").unwrap();
+        fs::write(pipeline_manifest::inputs_path(&run_manifest), b"").unwrap();
 
         let prepared = PreparedRun {
             version: procedure_definition::PREPARED_RUN_VERSION,
@@ -1097,7 +1175,7 @@ mod tests {
         };
 
         let error = verify_prepared_run(&prepared).unwrap_err();
-        assert!(error.to_string().contains("run manifest hash mismatch"));
+        assert!(error.to_string().contains("run pipeline hash mismatch"));
 
         fs::remove_dir_all(base).unwrap();
     }
@@ -1193,33 +1271,24 @@ mod tests {
         prepared.prepared_run
     }
 
-    /// An external a stage is bound to, among the pipeline's own stages and
-    /// its repeated ones.
-    fn bound_external(manifest: &Path, stage: &str, parameter: &str) -> String {
-        let manifest: toml::Value = toml::from_str(&fs::read_to_string(manifest).unwrap()).unwrap();
-        let repeated = manifest["pipeline"]["repeat"]
-            .as_array()
-            .unwrap()
+    /// The commitments a run gives one of its inputs, in order.
+    fn bound_commitments(manifest: &Path, input: &str) -> Vec<String> {
+        pipeline_manifest::read_inputs(manifest).unwrap()[input]
             .iter()
-            .flat_map(|repeat| repeat["stage"].as_array().unwrap().iter());
-        manifest["pipeline"]["stage"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .chain(repeated)
-            .find(|entry| entry["name"].as_str() == Some(stage))
-            .and_then(|entry| {
-                entry["inputs"][parameter]["external"]["commitment"]
-                    .as_str()
-                    .map(str::to_string)
-            })
-            .unwrap()
+            .map(|value| value.commitment.clone())
+            .collect()
+    }
+
+    /// The commitment of an input a run gives one value.
+    fn bound_external(manifest: &Path, input: &str) -> String {
+        let commitments = bound_commitments(manifest, input);
+        assert_eq!(commitments.len(), 1, "{input}");
+        commitments[0].clone()
     }
 
     /// The commitments of a run's text, range by range.
-    fn text_commitments(manifest: &Path) -> toml::Value {
-        let manifest: toml::Value = toml::from_str(&fs::read_to_string(manifest).unwrap()).unwrap();
-        manifest["pipeline"]["input"]["prompt_text"]["commitments"].clone()
+    fn text_commitments(manifest: &Path) -> Vec<String> {
+        bound_commitments(manifest, "prompt_text")
     }
 
     #[test]
@@ -1276,12 +1345,12 @@ mod tests {
             text_commitments(&frozen_manifest)
         );
         assert_eq!(
-            bound_external(&manifest, "prompt_bind_p{j}", "text_digest"),
-            bound_external(&frozen_manifest, "prompt_bind_p{j}", "text_digest")
+            bound_external(&manifest, "text_digest"),
+            bound_external(&frozen_manifest, "text_digest")
         );
         assert_ne!(
-            bound_external(&manifest, "prompt_bind_p{j}", "config"),
-            bound_external(&frozen_manifest, "prompt_bind_p{j}", "config")
+            bound_external(&manifest, "config"),
+            bound_external(&frozen_manifest, "config")
         );
         // The claim's ids and its prompt carried over.
         assert_eq!(
@@ -1290,8 +1359,8 @@ mod tests {
         );
         assert_eq!(rebuilt.max_new_tokens, frozen.max_new_tokens);
         assert_eq!(
-            bound_commitments(&manifest, "claimed_ids").unwrap(),
-            bound_commitments(&frozen_manifest, "claimed_ids").unwrap()
+            bound_commitments(&manifest, "claimed_ids"),
+            bound_commitments(&frozen_manifest, "claimed_ids")
         );
         fs::remove_dir_all(base).unwrap();
     }
@@ -1331,14 +1400,14 @@ mod tests {
         );
         for parameter in ["text_digest", "config"] {
             assert_eq!(
-                bound_external(&manifest, "prompt_bind_p{j}", parameter),
-                bound_external(&frozen_manifest, "prompt_bind_p{j}", parameter),
+                bound_external(&manifest, parameter),
+                bound_external(&frozen_manifest, parameter),
             );
         }
         for input in ["prompt_marks", "claimed_ids"] {
             assert_eq!(
-                bound_commitments(&manifest, input).unwrap(),
-                bound_commitments(&frozen_manifest, input).unwrap(),
+                bound_commitments(&manifest, input),
+                bound_commitments(&frozen_manifest, input),
             );
         }
         fs::remove_dir_all(base).unwrap();

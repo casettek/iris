@@ -169,11 +169,7 @@ pub(super) fn run_consensus_scenario(
 
     let raster_dir = claim_dir.join("raster");
     fs::create_dir(&raster_dir)?;
-    let mut run = command(raster, root);
-    run.args(["raster", "pipeline", "run"])
-        .arg(manifest)
-        .args(["--no-auth", "--run"])
-        .arg(&raster_dir);
+    let run = super::raster_pipeline_run(raster, root, manifest, &raster_dir)?;
     logged(run, &claim_dir.join("raster.log")).context("pipeline-raster execution")?;
     let order = procedure_definition::read_stage_order(&built.pipeline_dir)?
         .context("native pipeline recorded no stage inventory")?;

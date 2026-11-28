@@ -167,7 +167,7 @@ the pipeline then checks it.
   carries a model fault.
 - Missing, duplicate, unexpected, malformed, or error-bearing outputs fail.
 
-Raster's ordered stage inventory comes from its public `pipeline-commitment` file;
+Raster's ordered stage inventory comes from its public `pipeline-claim` file;
 this metadata does not imply authenticated execution. A pipeline run on native stages and older
 Raster runs can supply the inventory through `execution-times.json`. Timing JSON
 is not required from the current Raster CLI. A malformed commitment fails instead

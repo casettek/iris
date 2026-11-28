@@ -38,8 +38,8 @@ See [Raster pipeline](raster-pipeline.md) for the stages and
 ## How a pipeline is put together
 
 A model import knows nothing of procedure kinds. It writes one inference's segment of a
-pipeline to its `Raster.toml`: the pipeline inputs and the stages from the first bind
-to the last check. The first bind is given the constant source record, as every
+pipeline to its `Raster.toml`: the run inputs it declares, the stages from the first bind
+to the last check, and the values of the inputs that are the model's. The first bind is given the constant source record, as every
 later bind is, so the segment on its own is a pipeline for a text taken as given, with
 no result.
 
@@ -55,12 +55,13 @@ file in `procedures/` lists:
    of the constant. The result step is the kind's result stage, reading the
    last check of each inference its inputs name.
 
-`claim build` then fills the template in for one run, as before. A run whose
-text is taken as given removes the `source` stage again and gives the first bind
-back its constant. The inputs of the `source` and result stages are written in
-the template as `{ run = "..." }`, which is no binding Raster reads: a template a
-run has not filled in is not a pipeline. The `relay` stage's recipe is written
-the same way.
+`claim build` then writes the run's pipeline: the template without its values
+as the manifest, and an inputs file that gives every declared input its file.
+A run whose text is taken as given removes the `source` stage again, gives the
+first bind back its constant, and declares nothing for the source. The inputs
+of the `source` and result stages are run inputs the template declares and
+gives no value (`source_signer`, `result_forms`): the run gives them. The
+`relay` stage's recipe is declared the same way.
 
 The stage projects are found beside the model's own: the template names the
 directory of `prompt-bind`, and `prompt-source` and the result program are its
@@ -71,12 +72,12 @@ neighbours.
 In a procedure kind of one inference the stages keep the names an import gives them:
 `prompt_bind_p0`, `check_c1`. In a procedure kind of several, each inference's names
 carry its label in front, `m0_` for the first model and `m1_` for the second:
-its stages, its repeats, its pipeline inputs, what its stages take from each other,
-and the marks a run replaces with its range counts. `source` and the result
+its stages, its repeats, its run inputs and their values, what its stages take from
+each other, and the inputs its counts and last ranges are read from. `source` and the result
 stage have no label. The native runner reads a stage's kind through the label
 (`unlabelled`).
 
-Run preparation fills in each inference's segment of the template from that
+Run preparation gives each inference's inputs from that
 inference's run files, which are in a directory of their own under the run's
 `prompt/` directory: `prompt/m0/`, `prompt/m1/`. A procedure kind of one inference
 keeps its files in `prompt/`.

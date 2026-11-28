@@ -71,10 +71,16 @@ const CHECK_OF: &[(&str, &str)] = &[
         "UnapprovedProgram",
         "challenge admission: the stage names an approved program",
     ),
-    ("OutputNotDisputed", "challenge: Raster admits it"),
-    ("TraceTooShort", "challenge: Raster admits it"),
-    ("WindowSizeNotProtocol", "challenge: Raster admits it"),
-    ("NonCanonicalBitsPerItem", "challenge: Raster admits it"),
+    ("OutputNotDisputed", "challenge: admitted on its own bytes"),
+    ("TraceTooShort", "challenge: admitted on its own bytes"),
+    (
+        "WindowSizeNotProtocol",
+        "challenge: admitted on its own bytes",
+    ),
+    (
+        "NonCanonicalBitsPerItem",
+        "challenge: admitted on its own bytes",
+    ),
 ];
 
 /// An address no claim or challenge here is made for.

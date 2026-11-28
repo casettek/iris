@@ -550,11 +550,7 @@ fn run_case(
     let claimed = prepared.claimed_token_ids.clone();
     let raster_dir = dir.join("raster");
     fs::create_dir(&raster_dir)?;
-    let mut run = command(raster, root);
-    run.args(["raster", "pipeline", "run"])
-        .arg(&prepared.manifest_path)
-        .args(["--no-auth", "--run"])
-        .arg(&raster_dir);
+    let run = raster_pipeline_run(raster, root, &prepared.manifest_path, &raster_dir)?;
     let duration = logged(run, &dir.join("raster.log")).context("pipeline-raster execution")?;
     report["raster_seconds"] = json!(duration);
 
@@ -989,15 +985,11 @@ fn run_pipeline_fault_scenario(
             &mark_files,
             &claimed_files,
         )?;
-        fs::write(&manifest, rendered)?;
+        rendered.write(&manifest)?;
 
         let raster_dir = dir.join("raster");
         fs::create_dir(&raster_dir)?;
-        let mut run = command(raster, root);
-        run.args(["raster", "pipeline", "run"])
-            .arg(&manifest)
-            .args(["--no-auth", "--run"])
-            .arg(&raster_dir);
+        let run = raster_pipeline_run(raster, root, &manifest, &raster_dir)?;
         logged(run, &dir.join("raster.log"))
             .with_context(|| format!("pipeline fault `{name}`: a Raster stage did not finish"))?;
         let pipeline_native_run = procedure_pipeline::CheckpointedInferenceExecutor
@@ -1203,7 +1195,7 @@ fn run_prompt_fault_scenario(
         false,
     ));
 
-    let template = fs::read_to_string(&prepared.manifest_path)?;
+    let template = run_pipeline_text(&prepared.manifest_path)?;
     let prompt_tokenizer = inference_prompt::prompt_tokenizer(&tokenizer)?;
     let text = &prepared.prepared_run.first()?.prompt.resolved_prompt;
     let raw_prompt = prepared.prepared_run.raw_prompt;
@@ -1245,18 +1237,12 @@ fn run_prompt_fault_scenario(
             .then(|| procedure_prepare::write_text_digest(&text_digest, &dir.join("prompt")))
             .transpose()?;
         let manifest = dir.join("Raster.toml");
-        fs::write(
-            &manifest,
-            prompt_only_manifest(&template, &texts, &files, text_digest.as_ref(), None)?,
-        )?;
+        prompt_only_manifest(&template, &texts, &files, text_digest.as_ref(), None)?
+            .write(&manifest)?;
 
         let raster_dir = dir.join("raster");
         fs::create_dir(&raster_dir)?;
-        let mut run = command(raster, root);
-        run.args(["raster", "pipeline", "run"])
-            .arg(&manifest)
-            .args(["--no-auth", "--run"])
-            .arg(&raster_dir);
+        let run = raster_pipeline_run(raster, root, &manifest, &raster_dir)?;
         logged(run, &dir.join("raster.log"))
             .with_context(|| format!("prompt fault `{name}`: a Raster stage did not finish"))?;
         let native_dir = procedure_pipeline::CheckpointedInferenceExecutor
@@ -1319,18 +1305,11 @@ fn run_long_text_case(
     let texts = procedure_prepare::write_text_slices(&slices, &files)?;
     let text_digest = procedure_prepare::write_text_digest(&text_digest, &files)?;
     let manifest = dir.join("Raster.toml");
-    fs::write(
-        &manifest,
-        prompt_only_manifest(template, &texts, &[], Some(&text_digest), None)?,
-    )?;
+    prompt_only_manifest(template, &texts, &[], Some(&text_digest), None)?.write(&manifest)?;
 
     let raster_dir = dir.join("raster");
     fs::create_dir(&raster_dir)?;
-    let mut run = command(raster, root);
-    run.args(["raster", "pipeline", "run"])
-        .arg(&manifest)
-        .args(["--no-auth", "--run"])
-        .arg(&raster_dir);
+    let run = raster_pipeline_run(raster, root, &manifest, &raster_dir)?;
     logged(run, &dir.join("raster.log")).context("a long text did not finish through Raster")?;
     let native_dir = procedure_pipeline::CheckpointedInferenceExecutor
         .run(procedure_pipeline::CheckpointedInferenceConfig {
@@ -1381,9 +1360,19 @@ fn block_name(block: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-/// A run manifest's prompt stages alone: a bind of each of these slices of
+/// A run's pipeline, read whole: its manifest with the values its inputs file
+/// gives, as one text. What [`prompt_only_manifest`] cuts down.
+fn run_pipeline_text(manifest_path: &Path) -> Result<String> {
+    let inputs = procedure_definition::pipeline_manifest::inputs_path(manifest_path);
+    Ok(fs::read_to_string(manifest_path)? + "\n" + &fs::read_to_string(inputs)?)
+}
+
+/// A run pipeline's prompt stages alone: a bind of each of these slices of
 /// text, and a check of each range over these marks. With no marks, only the
 /// binds. `claim`, when given, replaces what the run claims of the text.
+///
+/// `template` is a run's pipeline as [`run_pipeline_text`] reads it. Every
+/// other value a kept stage is given is the run's own.
 ///
 /// `source`, when given, keeps the source stage in front, on these inputs, and
 /// the first bind takes its record. Without it the first bind is given the
@@ -1394,21 +1383,9 @@ fn prompt_only_manifest(
     cuts: &[procedure_prepare::RunFile],
     text_digest: Option<&procedure_prepare::RunFile>,
     source: Option<&procedure_definition::PreparedSourceInputs>,
-) -> Result<String> {
-    let input = |name: &str,
-                 family: &str,
-                 files: &[procedure_prepare::RunFile]|
-     -> Result<String> {
-        let dir = files[0]
-            .path
-            .parent()
-            .context("run file has no directory")?;
-        Ok(format!(
-            "\n[pipeline.input.{name}]\nindex = \"j\"\npath = {:?}\nindex_path = {:?}\ncommitments = {:?}\n",
-            dir.join(format!("{family}_{{j}}.rastered")),
-            dir.join(format!("{family}_{{j}}.rindex")),
-            files.iter().map(|file| &file.commitment).collect::<Vec<_>>(),
-        ))
+) -> Result<blockchain_host::claim::RenderedPipeline> {
+    use procedure_definition::pipeline_manifest::{
+        lens, render_declarations, render_inputs, BindingDecl, InputValue, PipelineManifest,
     };
     // These pipelines have no source stage: the first bind is given the constant.
     let plain;
@@ -1427,85 +1404,120 @@ fn prompt_only_manifest(
     // repeat's.
     let prompt_stage =
         |block: &[&str], in_prompt: bool| in_prompt || block[0].trim() == "[[pipeline.stage]]";
-    let mut out = String::new();
+    let mut header = String::new();
+    let mut stages = String::new();
     let mut in_prompt = false;
     for block in &manifest_blocks(template) {
         let name = block_name(block);
-        match block[0].trim() {
-            "[pipeline]" => out.push_str(&(block.join("\n") + "\n")),
-            "[pipeline.input.prompt_text]" => out.push_str(&input("prompt_text", "text", texts)?),
-            "[pipeline.input.prompt_marks]" if !cuts.is_empty() => {
-                out.push_str(&input("prompt_marks", "marks", cuts)?)
+        let keep = match block[0].trim() {
+            "[pipeline]" => {
+                for line in block
+                    .iter()
+                    .filter(|line| !line.trim().starts_with("result ="))
+                {
+                    header.push_str(line);
+                    header.push('\n');
+                }
+                false
             }
             "[[pipeline.repeat]]" => {
                 in_prompt = name == "prompt";
-                if in_prompt {
-                    // Range 0 is the plain stages before this block.
-                    for line in block {
-                        if line.trim().starts_with("count =") {
-                            out.push_str(&format!("count = {}\n", texts.len() - 1));
-                        } else {
-                            out.push_str(line);
-                            out.push('\n');
-                        }
-                    }
-                }
+                in_prompt
             }
             "[[pipeline.stage]]" if name == "source" => {
-                let source = source.context("the pipeline has a source stage and no source")?;
-                for line in block {
-                    let binding = [
-                        ("signer", &source.signer),
-                        ("recipe", &source.recipe),
-                        ("documents", &source.documents),
-                    ]
-                    .into_iter()
-                    .find(|(param, _)| line.trim().starts_with(&format!("inputs.{param} =")));
-                    match binding {
-                        Some((param, file)) => out.push_str(
-                            &blockchain_host::claim::RunExternal::new(
-                                &file.path,
-                                &file.index_path,
-                                &file.commitment,
-                            )
-                            .binding(param),
-                        ),
-                        None => out.push_str(line),
-                    }
-                    out.push('\n');
-                }
+                ensure!(
+                    source.is_some(),
+                    "the pipeline has a source stage and no source"
+                );
+                true
             }
             "[[pipeline.stage]]" | "[[pipeline.repeat.stage]]"
-                if prompt_stage(block, in_prompt) && name.starts_with("prompt_bind_p") =>
+                if prompt_stage(block, in_prompt) =>
             {
-                for line in block {
-                    match text_digest {
-                        Some(text_digest) if line.trim().starts_with("inputs.text_digest =") => {
-                            out.push_str(
-                                &blockchain_host::claim::RunExternal::new(
-                                    &text_digest.path,
-                                    &text_digest.index_path,
-                                    &text_digest.commitment,
-                                )
-                                .binding("text_digest"),
-                            );
-                        }
-                        _ => out.push_str(line),
-                    }
-                    out.push('\n');
-                }
+                name.starts_with("prompt_bind_p")
+                    || (!cuts.is_empty() && name.starts_with("prompt_check_p"))
             }
-            "[[pipeline.stage]]" | "[[pipeline.repeat.stage]]"
-                if prompt_stage(block, in_prompt)
-                    && !cuts.is_empty()
-                    && name.starts_with("prompt_check_p") =>
-            {
-                out.push_str(&(block.join("\n") + "\n"));
-            }
-            _ => {}
+            _ => false,
+        };
+        if keep {
+            stages.push_str(&(block.join("\n") + "\n"));
         }
     }
-    Ok(out)
+    // The last range's last stage is the pipeline's result.
+    let last = if cuts.is_empty() {
+        "prompt_bind_p"
+    } else {
+        "prompt_check_p"
+    };
+    let header = format!(
+        "{}result = \"{last}{{last(prompt_text)}}\"\n",
+        header.trim_end().to_string() + "\n"
+    );
+
+    // Only what a kept stage is given is declared, and given.
+    let whole = PipelineManifest::parse(template)?;
+    let kept = PipelineManifest::parse(&format!(
+        "{header}{}{stages}",
+        render_declarations(&whole.inputs)
+    ))?;
+    let bound: std::collections::BTreeSet<&str> = kept
+        .stage_decls()
+        .flat_map(|(_, stage)| stage.inputs.values())
+        .filter_map(|binding| match binding {
+            BindingDecl::Input { input, .. } => Some(input.as_str()),
+            BindingDecl::From { .. } => None,
+        })
+        .collect();
+    let declared = whole
+        .inputs
+        .iter()
+        .filter(|(name, _)| bound.contains(name.as_str()))
+        .map(|(name, len)| (name.clone(), *len))
+        .collect();
+    let manifest = format!("{header}{}{stages}", render_declarations(&declared));
+
+    let value = |path: &Path, index_path: &Path, commitment: &str| InputValue {
+        path: path.to_string_lossy().into_owned(),
+        index_path: Some(index_path.to_string_lossy().into_owned()),
+        commitment: commitment.to_string(),
+    };
+    let files = |files: &[procedure_prepare::RunFile]| -> Vec<InputValue> {
+        files
+            .iter()
+            .map(|file| value(&file.path, &file.index_path, &file.commitment))
+            .collect()
+    };
+    let mut values = whole.values.clone();
+    values.retain(|name, _| bound.contains(name.as_str()));
+    values.insert("prompt_text".to_string(), files(texts));
+    if !cuts.is_empty() {
+        values.insert("prompt_marks".to_string(), files(cuts));
+    }
+    if let Some(text_digest) = text_digest {
+        values.insert(
+            "text_digest".to_string(),
+            files(std::slice::from_ref(text_digest)),
+        );
+    }
+    if let Some(source) = source {
+        for (name, file) in [
+            ("source_signer", &source.signer),
+            ("source_recipe", &source.recipe),
+            ("source_documents", &source.documents),
+        ] {
+            values.insert(
+                name.to_string(),
+                vec![value(&file.path, &file.index_path, &file.commitment)],
+            );
+        }
+    }
+    PipelineManifest::parse(&manifest)?
+        .expand(&lens(&values))
+        .context("the prompt stages alone are no pipeline")?;
+    Ok(blockchain_host::claim::RenderedPipeline {
+        manifest,
+        inputs: render_inputs(&values),
+    })
 }
 
 /// Compares a pipeline with native generation for the same prompt and output, bit
@@ -2312,6 +2324,63 @@ fn write_case(specification: &Path, case: &Case) -> Result<()> {
         format!("prompt = {}\n", serde_json::to_string(&case.prompt)?),
     )?;
     Ok(())
+}
+
+/// Raster's own run of a pipeline, unauthenticated, into `raster_dir`.
+///
+/// Raster runs a pipeline it has pinned, so the manifest is locked first: the
+/// lock is written beside it. The structure IWEBS derives from the manifest
+/// and the stage projects' locks is then held to the one Raster pinned, so a
+/// reader of the manifest here that differs from Raster's fails the gate.
+pub(crate) fn raster_pipeline_run(
+    raster: impl AsRef<std::ffi::OsStr> + Copy,
+    root: &Path,
+    manifest: &Path,
+    raster_dir: &Path,
+) -> Result<Command> {
+    let mut lock = command(raster, root);
+    lock.args(["raster", "pipeline", "lock"]).arg(manifest);
+    let locked = lock
+        .output()
+        .context("failed to start `cargo raster pipeline lock`")?;
+    ensure!(
+        locked.status.success(),
+        "Raster could not pin the pipeline of {}:\n{}{}",
+        manifest.display(),
+        String::from_utf8_lossy(&locked.stdout),
+        String::from_utf8_lossy(&locked.stderr)
+    );
+    let base = manifest.parent().context("the manifest has no directory")?;
+    let lock_path = base.join("Pipeline.lock");
+    let pinned: toml::Value = toml::from_str(&fs::read_to_string(&lock_path)?)
+        .with_context(|| format!("failed to parse {}", lock_path.display()))?;
+    let name = manifest.file_name().and_then(|name| name.to_str());
+    let pinned = pinned
+        .get("pipeline")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.get("manifest").and_then(toml::Value::as_str) == name)
+        .and_then(|entry| entry.get("structure_digest"))
+        .and_then(toml::Value::as_str)
+        .with_context(|| format!("{} pins no structure for the manifest", lock_path.display()))?;
+    let derived = hex::encode(
+        procedure_definition::pipeline_manifest::PipelineManifest::parse(&fs::read_to_string(
+            manifest,
+        )?)?
+        .structure_digest(base)?,
+    );
+    ensure!(
+        derived == pinned,
+        "IWEBS derives the structure {derived} from {}, and Raster pins {pinned}",
+        manifest.display()
+    );
+    let mut run = command(raster, root);
+    run.args(["raster", "pipeline", "run"])
+        .arg(manifest)
+        .args(["--no-auth", "--run"])
+        .arg(raster_dir);
+    Ok(run)
 }
 
 fn command(program: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {

@@ -8,6 +8,7 @@ pub mod encoding;
 pub mod generation;
 pub mod inference;
 pub mod pins;
+pub mod pipeline_manifest;
 pub mod procedure_kind;
 pub mod registry;
 pub mod replay_profile;
@@ -24,7 +25,7 @@ pub use checkpoint::{
     read_stage_order, verify_checkpoint_opening, write_checkpoint_hashes,
     write_checkpoint_hashes_artifact, write_checkpoint_list_artifact, write_stage_program,
     Checkpoint, CheckpointList, CHECKPOINTS_TXT, CHECKPOINT_HASHES_TXT, CHECKPOINT_LIST_JSON,
-    EXECUTION_TIMES_JSON, STAGE_PROGRAM_JSON,
+    EXECUTION_TIMES_JSON, RASTER_PIPELINE_CLAIM, STAGE_PROGRAM_JSON,
 };
 pub use divergence::{Divergence, DivergenceReason, DIVERGENCE_JSON};
 pub use inference::{
@@ -77,8 +78,8 @@ mod tests {
     }
 
     #[test]
-    fn raster_pipeline_commitment_preserves_order_without_timing_report() {
-        use raster_core::pipeline::{PipelineCommitment, PipelineShape, StageCheckpoint};
+    fn raster_pipeline_claim_preserves_order_without_timing_report() {
+        use raster_core::pipeline_structure::commitment::{PipelineClaim, StageCheckpoint};
         let base = temp_dir("pipeline-commitment-order");
         fs::create_dir_all(&base).unwrap();
         for name in ["prompt_bind", "prompt_check_p0", "embed_p0"] {
@@ -89,25 +90,25 @@ mod tests {
             "prompt_check_p0".to_string(),
             "embed_p0".to_string(),
         ];
-        let pipeline = PipelineCommitment {
-            stages: expected
+        let pipeline = PipelineClaim::new(
+            [0; 32],
+            Default::default(),
+            vec![],
+            2,
+            expected
                 .iter()
                 .map(|name| StageCheckpoint {
                     name: name.clone(),
                     program_commitment: vec![],
                     input_manifest_commitment: vec![],
-                    input_bindings: Default::default(),
                     output_payload_commitment: vec![],
                     output_structural_commitment: vec![],
                 })
                 .collect(),
-            shape: PipelineShape {
-                spec_digest: vec![],
-                repeats: vec![],
-            },
-        };
+        )
+        .unwrap();
         fs::write(
-            base.join("pipeline-commitment"),
+            base.join(RASTER_PIPELINE_CLAIM),
             postcard::to_allocvec(&pipeline).unwrap(),
         )
         .unwrap();
@@ -128,11 +129,11 @@ mod tests {
             r#"{"stages":[{"name":"embed_p0"}]}"#,
         )
         .unwrap();
-        fs::write(base.join("pipeline-commitment"), b"invalid").unwrap();
+        fs::write(base.join(RASTER_PIPELINE_CLAIM), b"invalid").unwrap();
         assert!(read_stage_order(&base)
             .unwrap_err()
             .to_string()
-            .contains("pipeline-commitment"));
+            .contains(RASTER_PIPELINE_CLAIM));
         fs::remove_dir_all(base).unwrap();
     }
 

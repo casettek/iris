@@ -278,27 +278,49 @@ mod tests {
     fn the_single_procedure_kind_puts_a_source_before_its_inference_and_a_result_after() {
         let single = ProcedureKind::verify_single();
         let template = single.pipeline_template(&[PART]).unwrap();
-        let expected = PART
-            .replacen(
-                "\n[[pipeline.stage]]\nname = \"prompt_bind_p0\"",
-                "\n[[pipeline.stage]]\nname = \"source\"\nproject = \"raster-stages/prompt-source\"\n\
-                 inputs.signer = { run = \"source_signer\" }\n\
-                 inputs.recipe = { run = \"source_recipe\" }\n\
-                 inputs.documents = { run = \"source_documents\" }\n\
-                 \n[[pipeline.stage]]\nname = \"prompt_bind_p0\"",
-                1,
-            )
-            // Only range 0's bind takes the record: the later ones keep the
-            // constant.
-            .replacen(
-                "inputs.source = { external = { path = \"model/no_source.rastered\", index_path = \"model/no_source.rindex\", commitment = \"n0\" } }",
-                "inputs.source = { from = \"source\" }",
-                1,
-            )
-            + "\n[[pipeline.stage]]\nname = \"result\"\nproject = \"raster-stages/claim-result\"\n\
-               inputs.check = { from = \"check_c@LAST_CLAIMED_RANGE@\" }\n\
-               inputs.forms = { run = \"result_forms\" }\n";
-        assert_eq!(template, expected);
+        use crate::pipeline_manifest::{ManifestInput, PipelineManifest};
+        let manifest = PipelineManifest::parse(&template).unwrap();
+        assert_eq!(manifest.result.as_deref(), Some("result"));
+        // What the source and the result are given is the run's.
+        for run_input in [
+            "source_signer",
+            "source_recipe",
+            "source_documents",
+            "result_forms",
+        ] {
+            assert!(manifest.inputs.contains_key(run_input), "{run_input}");
+            assert!(!manifest.values.contains_key(run_input), "{run_input}");
+        }
+        let stages = crate::shape::tests::expanded(&template);
+        let names: Vec<&str> = stages.iter().map(|stage| stage.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "source",
+                "prompt_bind_p0",
+                "prompt_bind_p1",
+                "check_c0",
+                "result"
+            ]
+        );
+        assert_eq!(stages[0].project, "raster-stages/prompt-source");
+        // Only range 0's bind takes the record: the later ones keep the
+        // constant.
+        assert_eq!(
+            stages[1].inputs["source"],
+            ManifestInput::From("source".to_string())
+        );
+        assert_eq!(
+            stages[2].inputs["source"],
+            ManifestInput::Input {
+                input: "no_source".to_string(),
+                index: 0
+            }
+        );
+        assert_eq!(
+            stages[4].inputs["check"],
+            ManifestInput::From("check_c0".to_string())
+        );
         // The stages a run does not fill in are a pipeline Raster's own reader
         // would take: the template is TOML.
         toml::from_str::<toml::Value>(&template).unwrap();
@@ -395,14 +417,14 @@ mod tests {
         );
         assert_eq!(
             result["inputs"]["first"]["from"].as_str(),
-            Some("m0_check_c@m0_LAST_CLAIMED_RANGE@")
+            Some("m0_check_c{last(m0_claimed_ids)}")
         );
         assert_eq!(
             result["inputs"]["second"]["from"].as_str(),
-            Some("m1_check_c@m1_LAST_CLAIMED_RANGE@")
+            Some("m1_check_c{last(m1_claimed_ids)}")
         );
         assert_eq!(
-            result["inputs"]["forms"]["run"].as_str(),
+            result["inputs"]["forms"]["input"].as_str(),
             Some("result_forms")
         );
         // Both inferences are held to the one source.

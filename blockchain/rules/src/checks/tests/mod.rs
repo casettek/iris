@@ -5,9 +5,7 @@ use super::*;
 
 use std::path::{Path, PathBuf};
 
-use raster_core::pipeline::{
-    DefenceRefusal, InputBindingSource, PipelineCommitment, PipelineShape, StageCheckpoint,
-};
+use super::stage_dispute::{DefenceRefusal, PipelineCommitment};
 use raster_core::transition::{TraceCommitmentHeader, TransitionJournal};
 
 use sha2::{Digest, Sha256};
@@ -16,9 +14,9 @@ use crate::availability::{BlobContents, PostedBlob};
 use inference_manifest::native_run::{model_id_of, ModelCommitment, ModelManifest};
 use procedure_definition::checkpoint::{checkpoints_root, Checkpoint, CheckpointList};
 
+use super::stage_dispute::DefenceReason;
 use procedure_definition::procedure_kind::ProcedureKind;
 use raster_core::fingerprint::{BitPacker, Fingerprint};
-use raster_core::pipeline::DefenceReason;
 use raster_core::transition::{
     EntrypointAuthorization, InitTransition, OutputAuthorization, SerializableFrontier,
     TransitionState,

@@ -2,12 +2,14 @@
 //! claim fixed or posted, to the files each stage loads and the pipeline the
 //! stages are run from.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use inference_manifest::{file_sha256 as sha256_file, ModelManifest};
+use procedure_definition::pipeline_manifest::{self, BindingDecl, InputValue, PipelineManifest};
 use procedure_definition::run_inputs::PostedRun;
 use procedure_definition::{
     read_json, write_json, Case, InferenceResult, PreparedRun, Specification, PREPARED_RUN_JSON,
@@ -450,9 +452,8 @@ pub fn prepare_run(run: PipelineRun<'_>) -> Result<PreparedPipelineRun> {
     let manifest_path = run_dir.join("Raster.toml");
     fs::create_dir_all(&run_dir)
         .with_context(|| format!("failed to create {}", run_dir.display()))?;
-    fs::write(&manifest_path, &run_manifest)
-        .with_context(|| format!("failed to write {}", manifest_path.display()))?;
-    let run_manifest_sha256 = format!("{:x}", Sha256::digest(run_manifest.as_bytes()));
+    run_manifest.write(&manifest_path)?;
+    let run_manifest_sha256 = run_manifest.sha256();
     let prepared_run = PreparedRun {
         version: procedure_definition::PREPARED_RUN_VERSION,
         procedure_kind,
@@ -496,28 +497,12 @@ pub fn prepare_run(run: PipelineRun<'_>) -> Result<PreparedPipelineRun> {
     })
 }
 
-const RUN_PLACEHOLDER_DIR: &str = "target/iwebs/run-prompt-placeholder/";
-
 /// The name the relay stage's recipe goes by among a run's files.
 const RELAY_RECIPE: &str = "relay_recipe";
 
-/// The parameter and the run's file of a template line a run fills in:
-/// `inputs.recipe = { run = "relay_recipe" }`.
-fn run_input_of(line: &str) -> Option<(&str, &str)> {
-    let (param, value) = line.strip_prefix("inputs.")?.split_once(" = ")?;
-    let file = value.strip_prefix("{ run = \"")?.strip_suffix("\" }")?;
-    Some((param, file))
-}
-
-/// Marks where the template names the last prompt range.
-const LAST_PROMPT_RANGE: &str = "@LAST_PROMPT_RANGE@";
-
-/// Marks where the template names the last claimed range.
-const LAST_CLAIMED_RANGE: &str = "@LAST_CLAIMED_RANGE@";
-
 /// The pipeline of a run whose text is taken as given: the template without its
-/// source stage, and each inference's first bind given the constant its later
-/// binds are.
+/// source stage, each inference's first bind given the constant its later
+/// binds are, and no declaration of what only the source stage was given.
 pub fn without_source_stage(template: &str) -> Result<String> {
     let lines: Vec<&str> = template.lines().collect();
     let takes_record = |line: &str| line.trim() == "inputs.source = { from = \"source\" }";
@@ -547,7 +532,7 @@ pub fn without_source_stage(template: &str) -> Result<String> {
             let constant = lines[index..]
                 .iter()
                 .map(|line| line.trim_start())
-                .find(|line| line.starts_with("inputs.source = { external"))
+                .find(|line| line.starts_with("inputs.source = { input"))
                 .context("pipeline template gives no later bind a constant source")?;
             out.push(constant.to_string());
             rebound += 1;
@@ -561,7 +546,39 @@ pub fn without_source_stage(template: &str) -> Result<String> {
         "incompatible pipeline template: expected one source stage and a first bind that takes its record; found {dropped} and {rebound}"
     );
     out.push(String::new());
-    Ok(out.join("\n"))
+    let plain = out.join("\n");
+
+    // A run gives every declared input a value, so what only the source
+    // stage was given is declared no longer.
+    let bound = |text: &str| -> Result<BTreeSet<String>> {
+        Ok(PipelineManifest::parse(text)?
+            .stage_decls()
+            .flat_map(|(_, stage)| stage.inputs.values())
+            .filter_map(|binding| match binding {
+                BindingDecl::Input { input, .. } => Some(input.clone()),
+                BindingDecl::From { .. } => None,
+            })
+            .collect())
+    };
+    let still_bound = bound(&plain)?;
+    let unbound: BTreeSet<String> = bound(template)?.difference(&still_bound).cloned().collect();
+    let mut kept = String::new();
+    let mut dropping = false;
+    for line in plain.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            dropping = trimmed
+                .strip_prefix("[pipeline.input.")
+                .or_else(|| trimmed.strip_prefix("[input."))
+                .and_then(|name| name.strip_suffix(']'))
+                .is_some_and(|name| unbound.contains(name));
+        }
+        if !dropping {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    Ok(kept)
 }
 
 /// The run files of one inference, and the label its names carry in the
@@ -579,26 +596,36 @@ pub struct InferenceFiles<'a> {
     pub claimed: &'a [crate::RunFile],
 }
 
-/// The inference a stage, a repeat or a pipeline input belongs to, and its name
-/// without the label. In a pipeline of one inference every name is that one's.
-fn inference_name<'n>(
-    name: &'n str,
-    inferences: &[InferenceFiles<'_>],
-) -> Option<(usize, &'n str)> {
-    if let [only] = inferences {
-        if only.label.is_empty() {
-            return Some((0, name));
-        }
-    }
-    inferences.iter().enumerate().find_map(|(index, files)| {
-        name.strip_prefix(files.label)
-            .filter(|_| !files.label.is_empty())
-            .map(|rest| (index, rest))
-    })
+/// A run's pipeline: the manifest, which is every run's of the procedure, and
+/// the inputs file, which is this run's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPipeline {
+    /// `Raster.toml`.
+    pub manifest: String,
+    /// `Raster.inputs.toml`.
+    pub inputs: String,
 }
 
-/// Fills the template of a pipeline of one inference for one run. See
-/// [`render_pipeline`].
+impl RenderedPipeline {
+    /// Writes both files, the inputs file beside the manifest.
+    pub fn write(&self, manifest_path: &Path) -> Result<()> {
+        let inputs_path = pipeline_manifest::inputs_path(manifest_path);
+        for (path, text) in [
+            (manifest_path, &self.manifest),
+            (&inputs_path, &self.inputs),
+        ] {
+            fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// What a claim fixes of its pipeline: one hash over both files.
+    pub fn sha256(&self) -> String {
+        pipeline_manifest::run_pipeline_sha256(self.manifest.as_bytes(), self.inputs.as_bytes())
+    }
+}
+
+/// The pipeline of a run of one inference. See [`render_pipeline`].
 #[allow(clippy::too_many_arguments)]
 pub fn render_ranged_manifest(
     template: &str,
@@ -611,7 +638,7 @@ pub fn render_ranged_manifest(
     forms: &crate::RunFile,
     prompt: &[crate::RunFile],
     claimed: &[crate::RunFile],
-) -> Result<String> {
+) -> Result<RenderedPipeline> {
     render_pipeline(
         template,
         template_dir,
@@ -630,13 +657,20 @@ pub fn render_ranged_manifest(
     )
 }
 
-/// Fills a pipeline template for one run. For each inference: the procedure,
-/// the stage schedule and the text digest, the range counts, the last prompt
-/// and claimed ranges' indexes, and each range's committed text, marks or
-/// claimed ids. For the run: the source stage's inputs and the result stage's
-/// forms. A run without a source gets a pipeline without the source stage.
-/// `run_files` are the run's other files, each by the name the template asks
-/// for it by: every one is used once.
+/// A pipeline template's pipeline for one run.
+///
+/// The manifest is the template's, with no value in it: its counts are the
+/// lengths of the run's inputs and its last ranges are read from them, so
+/// nothing of it is the run's. A run without a source gets a pipeline
+/// without the source stage.
+///
+/// The inputs file gives every declared run input its values: the ones the
+/// imports wrote, and the run's. For each inference those are the
+/// configuration, the stage schedule and the text digest, and each range's
+/// text, marks or claimed ids. For the run they are the source stage's
+/// inputs and the result stage's forms. `run_files` are the run's other
+/// files, each by the name the template declares it by. Every declared input
+/// is given once, and nothing is given that is not declared.
 pub fn render_pipeline(
     template: &str,
     template_dir: &Path,
@@ -644,7 +678,7 @@ pub fn render_pipeline(
     source: Option<&procedure_definition::PreparedSourceInputs>,
     forms: &crate::RunFile,
     run_files: &[(&str, &crate::RunFile)],
-) -> Result<String> {
+) -> Result<RenderedPipeline> {
     anyhow::ensure!(!inferences.is_empty(), "a run needs at least one inference");
     for files in inferences {
         anyhow::ensure!(
@@ -661,277 +695,76 @@ pub fn render_pipeline(
         Some(_) => template,
         None => without_source_stage(&template)?,
     };
-    let mut table = String::new();
-    let mut name = String::new();
-    let mut fan_index = String::new();
-    // Where the table being read starts its index. Range 0 of the prompt and
-    // of the checks is written out as plain stages, so those repeats and the
-    // prompt ranges' layer fans start at 1 and run one time fewer.
-    let mut start = 0_usize;
-    // For each inference: prompt repeats, claimed repeats, prompt externals,
-    // claimed externals, per-layer prompt fans, per-layer claimed fans, text
-    // externals, procedure bindings, schedule bindings, text digest
-    // bindings.
-    let mut replaced = vec![[0_usize; 10]; inferences.len()];
-    // For the run: the source stage's inputs, the result stage's forms.
-    let (mut source_inputs, mut result_forms) = (0_usize, 0_usize);
-    let mut other_inputs = vec![0_usize; run_files.len()];
-    let mut out = Vec::new();
-    for line in template.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            table = trimmed.to_string();
-            name.clear();
-            fan_index.clear();
-            start = 0;
-        }
-        if trimmed.starts_with("start =") {
-            let value: toml::Value = toml::from_str(trimmed)?;
-            start = value["start"]
-                .as_integer()
-                .and_then(|start| usize::try_from(start).ok())
-                .context("invalid repeat start")?;
-        }
-        if trimmed.starts_with("name =") {
-            let value: toml::Value = toml::from_str(trimmed)?;
-            name = value["name"]
-                .as_str()
-                .context("invalid stage/repeat name")?
-                .to_string();
-        }
-        if trimmed.starts_with("index =") {
-            let value: toml::Value = toml::from_str(trimmed)?;
-            fan_index = value["index"]
-                .as_str()
-                .context("invalid repeat index")?
-                .to_string();
-        }
-        // The inference the stage or repeat being read belongs to.
-        let named = inference_name(&name, inferences);
-        // Every bind stage is given its inference's three statements: range
-        // 0's, and the template of the ranges after it.
-        if let Some((inference, base)) = named {
-            if matches!(
-                (table.as_str(), base),
-                ("[[pipeline.stage]]", "prompt_bind_p0")
-                    | ("[[pipeline.repeat.stage]]", "prompt_bind_p{j}")
-            ) {
-                let files = &inferences[inference];
-                let binding = if trimmed.starts_with("inputs.config =") {
-                    Some(("config", files.config, 7))
-                } else if trimmed.starts_with("inputs.schedule =") {
-                    Some(("schedule", files.schedule, 8))
-                } else if trimmed.starts_with("inputs.text_digest =") {
-                    Some(("text_digest", files.text_digest, 9))
-                } else {
-                    None
-                };
-                if let Some((param, file, slot)) = binding {
-                    replaced[inference][slot] += 1;
-                    out.push(
-                        RunExternal::new(&file.path, &file.index_path, &file.commitment)
-                            .binding(param),
-                    );
-                    continue;
-                }
-            }
-        }
-        if let (("[[pipeline.stage]]", "source"), Some(source)) =
-            ((table.as_str(), name.as_str()), source)
-        {
-            let binding = [
-                ("signer", &source.signer),
-                ("recipe", &source.recipe),
-                ("documents", &source.documents),
-            ]
-            .into_iter()
-            .find(|(param, _)| trimmed.starts_with(&format!("inputs.{param} =")));
-            if let Some((param, file)) = binding {
-                source_inputs += 1;
-                out.push(
-                    RunExternal::new(&file.path, &file.index_path, &file.commitment).binding(param),
-                );
-                continue;
-            }
-        }
-        if (table.as_str(), name.as_str()) == ("[[pipeline.stage]]", "result")
-            && trimmed.starts_with("inputs.forms =")
-        {
-            result_forms += 1;
-            out.push(
-                RunExternal::new(&forms.path, &forms.index_path, &forms.commitment)
-                    .binding("forms"),
-            );
-            continue;
-        }
-        // Any other input the template leaves to the run, by its file's name.
-        if let Some((param, wanted)) = run_input_of(trimmed) {
-            let at = run_files
-                .iter()
-                .position(|(file, _)| *file == wanted)
-                .with_context(|| {
-                    format!(
-                        "the pipeline template asks stage `{name}` for the run's `{wanted}`, which \
-                         this run did not write"
-                    )
-                })?;
-            let file = run_files[at].1;
-            other_inputs[at] += 1;
-            out.push(
-                RunExternal::new(&file.path, &file.index_path, &file.commitment).binding(param),
-            );
-            continue;
-        }
-        // A pipeline input's table is named for the inference it belongs to.
-        let input = table
-            .strip_prefix("[pipeline.input.")
-            .and_then(|input| input.strip_suffix(']'))
-            .and_then(|input| inference_name(input, inferences));
-        let files = input.and_then(|(inference, base)| {
-            let files = &inferences[inference];
-            match base {
-                "prompt_text" => Some((inference, files.text, 6)),
-                "prompt_marks" => Some((inference, files.marks, 2)),
-                "claimed_ids" => Some((inference, files.claimed, 3)),
-                _ => None,
-            }
-        });
-        if let Some((inference, files, slot)) = files {
-            if let Some(key) = ["index_path", "path"]
-                .into_iter()
-                .find(|key| trimmed.starts_with(&format!("{key} =")))
-            {
-                // Keep the indexed file name (`marks_{j}.rastered`), move it
-                // from the placeholder directory to this run's.
-                let value: toml::Value = toml::from_str(trimmed)?;
-                let placeholder = value[key].as_str().context("invalid input path")?;
-                anyhow::ensure!(
-                    placeholder.contains(RUN_PLACEHOLDER_DIR),
-                    "input path {placeholder} is not a run placeholder"
-                );
-                let file_name = Path::new(placeholder)
-                    .file_name()
-                    .context("input path has no file name")?;
-                let dir = files[0]
-                    .path
-                    .parent()
-                    .context("run file has no directory")?;
-                out.push(format!("{key} = {:?}", dir.join(file_name)));
-                continue;
-            }
-            if trimmed.starts_with("commitments =") {
-                replaced[inference][slot] += 1;
-                out.push(String::from("commitments = ["));
-                out.extend(
-                    files
-                        .iter()
-                        .enumerate()
-                        .map(|(index, file)| format!("  {:?}, # {index}", file.commitment)),
-                );
-                out.push(String::from("]"));
-                continue;
-            }
-        }
-        if table == "[[pipeline.repeat]]" && trimmed.starts_with("count =") {
-            let (inference, base) = named
-                .with_context(|| format!("unexpected repeat `{name}` in pipeline template"))?;
-            let files = &inferences[inference];
-            let range_count = match base {
-                "prompt" => Some((0, files.marks.len())),
-                "claimed_embed" | "claimed" => Some((1, files.claimed.len())),
-                // Layer blocks keep their model-fixed counts.
-                "layers" | "shared_layers" => None,
-                _ => anyhow::bail!("unexpected repeat `{name}` in pipeline template"),
-            };
-            if let Some((slot, count)) = range_count {
-                replaced[inference][slot] += 1;
-                out.push(format!("count = {}", iterations(count, start)?));
-                continue;
-            }
-        }
-        // A layer block's inner fans run once per prompt or claimed range.
-        if table == "[[pipeline.repeat.stage]]" && trimmed.starts_with("count =") {
-            if let Some((inference, _)) = named {
-                let files = &inferences[inference];
-                let range_count = match fan_index.as_str() {
-                    "j" => Some((4, files.marks.len())),
-                    "k" => Some((5, files.claimed.len())),
-                    _ => None,
-                };
-                if let Some((slot, count)) = range_count {
-                    replaced[inference][slot] += 1;
-                    out.push(format!("count = {}", iterations(count, start)?));
-                    continue;
-                }
-            }
-        }
-        // Where the template names an inference's last prompt or claimed
-        // range, by that inference's label.
-        let mut line = line.to_string();
-        for files in inferences {
-            let label = files.label;
-            line = line
-                .replace(
-                    &format!("@{label}{}@", LAST_PROMPT_RANGE.trim_matches('@')),
-                    &(files.marks.len() - 1).to_string(),
-                )
-                .replace(
-                    &format!("@{label}{}@", LAST_CLAIMED_RANGE.trim_matches('@')),
-                    &(files.claimed.len() - 1).to_string(),
-                );
-        }
-        out.push(line);
-    }
-    let filled = replaced.iter().all(|replaced| {
-        replaced[..4] == [1, 2, 1, 1]
-            && replaced[4] != 0
-            && replaced[4] == replaced[5]
-            && replaced[6..10] == [1, 2, 2, 2]
-    });
-    anyhow::ensure!(
-        other_inputs.iter().all(|filled| *filled == 1),
-        "incompatible pipeline template: it asks for each of the run's files {:?} {other_inputs:?} \
-         times, not once",
-        run_files.iter().map(|(name, _)| *name).collect::<Vec<_>>()
-    );
-    if !filled || source_inputs != if source.is_some() { 3 } else { 0 } || result_forms != 1 {
-        anyhow::bail!("incompatible pipeline template: expected of each inference [prompt repeats, claimed repeats, prompt commitments, claimed commitments] = [1, 2, 1, 1], matching per-layer range fans, one set of text commitments, and a procedure, a schedule and a text digest binding for range 0's bind and for the later ranges'; and of the run three inputs for the source stage when it has a source, and the result stage's forms; found {replaced:?}, {source_inputs} and {result_forms}");
-    }
-    out.push(String::new());
-    Ok(out.join("\n"))
-}
+    let manifest = PipelineManifest::parse(&template).context("incompatible pipeline template")?;
 
-/// How many times a repeat over `ranges` ranges runs when its index starts
-/// at `start`.
-fn iterations(ranges: usize, start: usize) -> Result<usize> {
-    ranges
-        .checked_sub(start)
-        .with_context(|| format!("a repeat starts at range {start} of {ranges}"))
-}
-
-/// One run-specific external: the files and commitment a template
-/// placeholder is replaced with.
-pub struct RunExternal<'a> {
-    path: &'a Path,
-    index_path: &'a Path,
-    commitment: &'a str,
-}
-
-impl<'a> RunExternal<'a> {
-    pub fn new(path: &'a Path, index_path: &'a Path, commitment: &'a str) -> Self {
-        Self {
-            path,
-            index_path,
-            commitment,
+    let value_of = |path: &Path, index_path: &Path, commitment: &str| InputValue {
+        path: path.to_string_lossy().into_owned(),
+        index_path: Some(index_path.to_string_lossy().into_owned()),
+        commitment: commitment.to_string(),
+    };
+    let value = |file: &crate::RunFile| value_of(&file.path, &file.index_path, &file.commitment);
+    let mut run_values: Vec<(String, Vec<InputValue>)> = Vec::new();
+    for files in inferences {
+        let label = files.label;
+        for (name, of) in [
+            ("prompt_text", files.text),
+            ("prompt_marks", files.marks),
+            ("claimed_ids", files.claimed),
+        ] {
+            run_values.push((format!("{label}{name}"), of.iter().map(value).collect()));
+        }
+        for (name, file) in [
+            ("config", files.config),
+            ("schedule", files.schedule),
+            ("text_digest", files.text_digest),
+        ] {
+            run_values.push((format!("{label}{name}"), vec![value(file)]));
         }
     }
-
-    pub fn binding(&self, param: &str) -> String {
-        format!(
-            "inputs.{param} = {{ external = {{ path = {:?}, index_path = {:?}, commitment = {:?} }} }}",
-            self.path, self.index_path, self.commitment,
-        )
+    if let Some(source) = source {
+        for (name, file) in [
+            ("source_signer", &source.signer),
+            ("source_recipe", &source.recipe),
+            ("source_documents", &source.documents),
+        ] {
+            run_values.push((
+                name.to_string(),
+                vec![value_of(&file.path, &file.index_path, &file.commitment)],
+            ));
+        }
     }
+    run_values.push(("result_forms".to_string(), vec![value(forms)]));
+    for (name, file) in run_files {
+        run_values.push((name.to_string(), vec![value(file)]));
+    }
+
+    let mut values = manifest.values.clone();
+    for (name, given) in run_values {
+        anyhow::ensure!(
+            manifest.inputs.contains_key(&name),
+            "incompatible pipeline template: this run wrote `{name}`, which the template declares \
+             no run input for"
+        );
+        anyhow::ensure!(
+            values.insert(name.clone(), given).is_none(),
+            "incompatible pipeline template: `{name}` is given a value twice"
+        );
+    }
+    for name in manifest.inputs.keys() {
+        anyhow::ensure!(
+            values.contains_key(name),
+            "incompatible pipeline template: it declares the run input `{name}`, which this run \
+             did not write"
+        );
+    }
+    // The run's inputs are ones the manifest runs on.
+    manifest
+        .expand(&pipeline_manifest::lens(&values))
+        .context("the run's inputs do not fit its pipeline")?;
+    Ok(RenderedPipeline {
+        manifest: pipeline_manifest::without_values(&template),
+        inputs: pipeline_manifest::render_inputs(&values),
+    })
 }
 
 fn absolute(base: &Path, path: &Path) -> PathBuf {

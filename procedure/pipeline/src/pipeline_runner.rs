@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use procedure_definition::pipeline_manifest::{self, ManifestInput, PipelineManifest};
 use procedure_definition::{
     checkpoint_hash, read_checkpoint_from_stage_dir, Checkpoint, CheckpointList, Divergence,
     DivergenceReason, CHECKPOINT_LIST_JSON,
@@ -155,115 +156,6 @@ pub(crate) struct ExternalRef {
     #[serde(default)]
     index_path: Option<String>,
     commitment: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct RasterTomlDoc {
-    pipeline: PipelineTable,
-}
-
-#[derive(Debug, Deserialize)]
-struct PipelineTable {
-    #[serde(default, rename = "input")]
-    inputs: BTreeMap<String, InputDecl>,
-    #[serde(default, rename = "stage")]
-    stages: Vec<toml::Spanned<PlainStageSpec>>,
-    #[serde(default, rename = "repeat")]
-    repeats: Vec<toml::Spanned<RepeatSpec>>,
-}
-
-/// A `[[pipeline.stage]]` as the manifest writes it. Its bindings are a repeat
-/// stage's, read with no index in scope: a stage, an external, or a pipeline
-/// input by name.
-#[derive(Debug, Deserialize)]
-struct PlainStageSpec {
-    name: String,
-    project: String,
-    #[serde(default)]
-    inputs: BTreeMap<String, RepeatBinding>,
-}
-
-#[derive(Debug)]
-enum PipelineItem {
-    Stage(PlainStageSpec),
-    Repeat(RepeatSpec),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum InputDecl {
-    Indexed(IndexedInputDecl),
-    Single(ExternalRef),
-}
-
-#[derive(Debug, Deserialize)]
-struct IndexedInputDecl {
-    index: String,
-    path: String,
-    #[serde(default)]
-    index_path: Option<String>,
-    commitments: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RepeatSpec {
-    name: String,
-    index: String,
-    #[serde(default)]
-    start: u32,
-    count: u32,
-    #[serde(default, rename = "stage")]
-    stages: Vec<RepeatStageSpec>,
-    #[serde(default)]
-    exports: BTreeMap<String, ExportDecl>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RepeatStageSpec {
-    name: String,
-    project: String,
-    #[serde(default)]
-    index: Option<String>,
-    #[serde(default)]
-    start: u32,
-    #[serde(default)]
-    count: Option<u32>,
-    #[serde(default)]
-    inputs: BTreeMap<String, RepeatBinding>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum RepeatBinding {
-    From {
-        from: String,
-        #[serde(default)]
-        first: Option<String>,
-    },
-    Input {
-        input: String,
-    },
-    External {
-        external: ExternalRef,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-struct ExportDecl {
-    stage: String,
-    entry: String,
-}
-
-#[derive(Clone, Copy)]
-struct TemplateIndex<'a> {
-    name: &'a str,
-    value: u32,
-    start: u32,
-}
-
-enum RenderedTemplate {
-    Text(String),
-    Underflow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -760,269 +652,63 @@ fn run_inner(
     })
 }
 
+/// A run's pipeline, expanded: the manifest's stages on the lengths of the
+/// run's inputs, each input bound to the stage that makes it or to the file
+/// the run's inputs file gives it. The expansion is Raster's own.
 pub(crate) fn read_manifest(path: &Path) -> Result<Manifest> {
     let text =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    text.parse::<toml::Value>()
-        .context("failed to parse Raster.toml as TOML")?;
-    let doc: RasterTomlDoc =
-        toml::from_str(&text).context("failed to decode Raster.toml pipeline")?;
-    Ok(Manifest {
-        pipeline: expand_pipeline_table(doc.pipeline)?,
-    })
-}
-
-fn expand_pipeline_table(table: PipelineTable) -> Result<PipelineSpec> {
-    let inputs = flatten_input_decls(table.inputs)?;
-    let mut stages = Vec::new();
-    let mut exports = BTreeMap::new();
-
-    for item in merge_pipeline_items(table.stages, table.repeats) {
-        match item {
-            PipelineItem::Stage(stage) => {
-                let mut bound = BTreeMap::new();
-                for (param, binding) in &stage.inputs {
-                    bound.insert(
-                        param.clone(),
-                        expand_repeat_binding(binding, &inputs, &[])
-                            .with_context(|| format!("stage `{}`", stage.name))?,
-                    );
-                }
-                stages.push(StageSpec {
-                    name: stage.name,
-                    project: stage.project,
-                    inputs: bound,
-                });
-            }
-            PipelineItem::Repeat(repeat) => {
-                expand_repeat(&repeat, &inputs, &mut stages, &mut exports)?
-            }
-        }
-    }
-
-    resolve_export_sources(&mut stages, &exports);
-    Ok(PipelineSpec { stage: stages })
-}
-
-fn merge_pipeline_items(
-    stages: Vec<toml::Spanned<PlainStageSpec>>,
-    repeats: Vec<toml::Spanned<RepeatSpec>>,
-) -> Vec<PipelineItem> {
-    let mut items: Vec<(usize, PipelineItem)> = stages
-        .into_iter()
-        .map(|stage| (stage.span().start, PipelineItem::Stage(stage.into_inner())))
-        .chain(repeats.into_iter().map(|repeat| {
-            (
-                repeat.span().start,
-                PipelineItem::Repeat(repeat.into_inner()),
-            )
-        }))
-        .collect();
-    items.sort_by_key(|(offset, _)| *offset);
-    items.into_iter().map(|(_, item)| item).collect()
-}
-
-fn flatten_input_decls(
-    decls: BTreeMap<String, InputDecl>,
-) -> Result<BTreeMap<String, ExternalRef>> {
-    let mut inputs = BTreeMap::new();
-    for (name, decl) in decls {
-        match decl {
-            InputDecl::Single(external) => {
-                if inputs.insert(name.clone(), external).is_some() {
-                    bail!("pipeline input `{name}` is declared more than once");
-                }
-            }
-            InputDecl::Indexed(indexed) => {
-                for (member, external) in indexed.flatten(&name)? {
-                    if inputs.insert(member.clone(), external).is_some() {
-                        bail!("pipeline input `{member}` is declared more than once");
-                    }
-                }
-            }
-        }
-    }
-    Ok(inputs)
-}
-
-impl IndexedInputDecl {
-    fn flatten(self, family: &str) -> Result<Vec<(String, ExternalRef)>> {
-        let placeholder = format!("{{{}}}", self.index);
-        if !self.path.contains(&placeholder) {
+    let manifest = PipelineManifest::parse(&text)
+        .with_context(|| format!("failed to read the pipeline of {}", path.display()))?;
+    // A run's values are in its inputs file. A manifest that gives every
+    // value itself, as a fixture does, needs none.
+    let mut values = if pipeline_manifest::inputs_path(path).is_file() {
+        pipeline_manifest::read_inputs(path)?
+    } else {
+        Default::default()
+    };
+    for (name, given) in &manifest.values {
+        if values.insert(name.clone(), given.clone()).is_some() {
             bail!(
-                "[pipeline.input.{family}]: path '{}' does not mention '{placeholder}'",
-                self.path
+                "{} and its inputs file both give the run input `{name}`",
+                path.display()
             );
         }
-
-        Ok(self
-            .commitments
-            .into_iter()
-            .enumerate()
-            .map(|(idx, commitment)| {
-                let index = idx.to_string();
-                let render = |value: &str| value.replace(&placeholder, &index);
-                (
-                    format!("{family}_{idx}"),
-                    ExternalRef {
-                        path: render(&self.path),
-                        index_path: self.index_path.as_deref().map(render),
-                        commitment,
-                    },
-                )
-            })
-            .collect())
     }
-}
-
-fn expand_repeat(
-    repeat: &RepeatSpec,
-    inputs: &BTreeMap<String, ExternalRef>,
-    stages: &mut Vec<StageSpec>,
-    exports: &mut BTreeMap<String, String>,
-) -> Result<()> {
-    for outer in repeat.start..repeat.start + repeat.count {
-        let outer_index = TemplateIndex {
-            name: &repeat.index,
-            value: outer,
-            start: repeat.start,
-        };
-        for stage in &repeat.stages {
-            if let (Some(inner_name), Some(inner_count)) = (&stage.index, stage.count) {
-                for inner in stage.start..stage.start + inner_count {
-                    let inner_index = TemplateIndex {
-                        name: inner_name,
-                        value: inner,
-                        start: stage.start,
+    let stages = manifest
+        .expand(&pipeline_manifest::lens(&values))
+        .with_context(|| format!("{}", path.display()))?;
+    let stage = stages
+        .into_iter()
+        .map(|stage| {
+            let inputs = stage
+                .inputs
+                .into_iter()
+                .map(|(param, bound)| {
+                    let binding = match bound {
+                        ManifestInput::From(producer) => InputBinding::From(producer),
+                        ManifestInput::Input { input, index } => {
+                            let value = &values[&input][index as usize];
+                            InputBinding::External(ExternalRef {
+                                path: value.path.clone(),
+                                index_path: value.index_path.clone(),
+                                commitment: value.commitment.clone(),
+                            })
+                        }
                     };
-                    push_repeat_stage(stage, inputs, &[outer_index, inner_index], stages)?;
-                }
-            } else {
-                push_repeat_stage(stage, inputs, &[outer_index], stages)?;
+                    (param, binding)
+                })
+                .collect();
+            StageSpec {
+                name: stage.name,
+                project: stage.project,
+                inputs,
             }
-        }
-    }
-
-    let export_index = TemplateIndex {
-        name: &repeat.index,
-        value: repeat.start + repeat.count.saturating_sub(1),
-        start: repeat.start,
-    };
-    for (name, export) in &repeat.exports {
-        let source = if repeat.count == 0 {
-            export.entry.clone()
-        } else {
-            render_text(&export.stage, &[export_index])?
-        };
-        exports.insert(format!("{}.{}", repeat.name, name), source);
-    }
-
-    Ok(())
-}
-
-fn push_repeat_stage(
-    template: &RepeatStageSpec,
-    named_inputs: &BTreeMap<String, ExternalRef>,
-    indexes: &[TemplateIndex<'_>],
-    stages: &mut Vec<StageSpec>,
-) -> Result<()> {
-    let mut inputs = BTreeMap::new();
-    for (param, binding) in &template.inputs {
-        inputs.insert(
-            param.clone(),
-            expand_repeat_binding(binding, named_inputs, indexes)?,
-        );
-    }
-    stages.push(StageSpec {
-        name: render_text(&template.name, indexes)?,
-        project: template.project.clone(),
-        inputs,
-    });
-    Ok(())
-}
-
-fn expand_repeat_binding(
-    binding: &RepeatBinding,
-    named_inputs: &BTreeMap<String, ExternalRef>,
-    indexes: &[TemplateIndex<'_>],
-) -> Result<InputBinding> {
-    match binding {
-        RepeatBinding::From { from, first } => match render_template(from, indexes)? {
-            RenderedTemplate::Text(source) => Ok(InputBinding::From(source)),
-            RenderedTemplate::Underflow => {
-                let first = first.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "repeat binding `{from}` underflows but has no `first` fallback"
-                    )
-                })?;
-                Ok(InputBinding::From(render_text(first, indexes)?))
-            }
-        },
-        RepeatBinding::Input { input } => {
-            let name = render_text(input, indexes)?;
-            let external = named_inputs.get(&name).ok_or_else(|| {
-                anyhow::anyhow!("repeat binding names unknown pipeline input `{name}`")
-            })?;
-            Ok(InputBinding::External(external.clone()))
-        }
-        RepeatBinding::External { external } => Ok(InputBinding::External(external.clone())),
-    }
-}
-
-fn resolve_export_sources(stages: &mut [StageSpec], exports: &BTreeMap<String, String>) {
-    for stage in stages {
-        for binding in stage.inputs.values_mut() {
-            if let InputBinding::From(source) = binding {
-                if let Some(target) = exports.get(source) {
-                    *source = target.clone();
-                }
-            }
-        }
-    }
-}
-
-fn render_text(template: &str, indexes: &[TemplateIndex<'_>]) -> Result<String> {
-    match render_template(template, indexes)? {
-        RenderedTemplate::Text(value) => Ok(value),
-        RenderedTemplate::Underflow => {
-            bail!("template `{template}` underflows outside a `first` binding")
-        }
-    }
-}
-
-fn render_template(template: &str, indexes: &[TemplateIndex<'_>]) -> Result<RenderedTemplate> {
-    let mut rendered = String::new();
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        rendered.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        let close = after_open.find('}').ok_or_else(|| {
-            anyhow::anyhow!("template `{template}` has an unterminated placeholder")
-        })?;
-        let placeholder = &after_open[..close];
-        let (name, previous) = placeholder
-            .strip_suffix("-1")
-            .map(|name| (name, true))
-            .unwrap_or((placeholder, false));
-        let index = indexes
-            .iter()
-            .find(|index| index.name == name)
-            .ok_or_else(|| {
-                anyhow::anyhow!("template `{template}` references unknown index `{name}`")
-            })?;
-        if previous && index.value == index.start {
-            return Ok(RenderedTemplate::Underflow);
-        }
-        let value = if previous {
-            index.value - 1
-        } else {
-            index.value
-        };
-        rendered.push_str(&value.to_string());
-        rest = &after_open[close + 1..];
-    }
-    rendered.push_str(rest);
-    Ok(RenderedTemplate::Text(rendered))
+        })
+        .collect();
+    Ok(Manifest {
+        pipeline: PipelineSpec { stage },
+    })
 }
 
 pub(crate) fn validate_supported_stages(stages: &[StageSpec]) -> Result<()> {
@@ -2413,6 +2099,7 @@ mod tests {
             &path,
             r#"[pipeline]
 name = "empty-repeat"
+result = "embed_c9"
 
 [[pipeline.stage]]
 name = "check_c0"

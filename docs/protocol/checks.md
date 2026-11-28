@@ -47,9 +47,9 @@ of one family under one procedure kind differ in those alone.
 | The approved stage programs | The `program_commitment` each stage's `Raster.lock` holds at import time |
 | Each program's piped inputs | The pipeline template: an input is piped when any stage of the program takes it `from` another stage |
 | For each piped input, the programs that may produce it | The pipeline template |
-| For each piped input, the empty values it may hold | The fixed externals the pipeline's first stages are given in its place |
-| Each program's run inputs | The pipeline template: an input bound `{ run = ... }`, or to a file under the run placeholder directory. A checkpoint may name for such an input only a value the claim posted ([availability](availability.md#what-is-posted-and-what-is-not)) |
-| Each program's pinned inputs, with the commitments each may hold | The pipeline template: an input bound to a file the import wrote, or to a pipeline input of such files, which lists one commitment per layer. A checkpoint may name nothing else for such an input ([the blockchains](../blockchain/overview.md#the-ways-to-challenge-a-claim)) |
+| For each piped input, the empty values it may hold | The import's values the pipeline's first stages are given in its place |
+| Each program's run inputs | The pipeline template: an input bound to a run input the template gives no value. A checkpoint may name for such an input only a value the claim posted ([availability](availability.md#what-is-posted-and-what-is-not)) |
+| Each program's pinned inputs, with the commitments each may hold | The pipeline template: an input bound to a run input whose values the import gives, one commitment for a plain input and one per layer for a family. A checkpoint may name nothing else for such an input ([the blockchains](../blockchain/overview.md#the-ways-to-challenge-a-claim)) |
 
 **A model entry** is true of one model.
 
@@ -338,7 +338,8 @@ names. Two rules follow:
   must differ from the checkpoint's, and its trace must be committed at the
   protocol's window.
 - **A proof dismisses a challenge only when it is about the same checkpoint**
-  (`check_defence`, which applies Raster's `defend`). The proven window must be
+  (`check_defence`, which applies `defend`, the stage defence rule kept in
+  `blockchain/rules/src/checks/stage_dispute.rs`). The proven window must be
   against the challenger's trace commitment, run the checkpoint's program on the
   checkpoint's inputs, and end in a divergence or, on an honest trace, in an
   output other than the one the challenger stated. A window proven over another

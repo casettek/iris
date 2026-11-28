@@ -1,5 +1,5 @@
 {
-  "version": 21,
+  "version": 22,
   "family": "gemma-dense",
   "model_id": "bafd81aeb1a45c5d6bc97a8d33b4a3040787728dbcf732100939eed584e5c215",
   "model_commitments": [
@@ -436,6 +436,6 @@
   ],
   "provenance": {
     "raster_manifest_path": "Raster.toml",
-    "raster_manifest_sha256": "ba3ab2fb6685c80ac166902e888d70032b3f4adabe7c084104e51214601fa432"
+    "raster_manifest_sha256": "879fb0c89835d22ba09fa6624eab7d762a3ee31028687a33030ac267decbe200"
   }
 }

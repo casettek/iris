@@ -3,9 +3,292 @@ name = "iwebs"
 version = "0.1.0"
 
 [pipeline.input.aux_witness]
+len = 42
+
+[pipeline.input.aux_layer]
+len = 42
+
+[pipeline.input.transformer_layer]
+len = 42
+
+[pipeline.input.prompt_text]
+max_len = 65536
+
+[pipeline.input.prompt_marks]
+max_len = 65536
+
+[pipeline.input.claimed_ids]
+max_len = 65536
+
+[pipeline.input.config]
+
+[pipeline.input.input_embedding_embedding]
+
+[pipeline.input.input_embedding_empty_sequence]
+
+[pipeline.input.input_embedding_no_claim]
+
+[pipeline.input.input_embedding_no_prompt]
+
+[pipeline.input.input_embedding_witness]
+
+[pipeline.input.prompt_bind_empty_prompt]
+
+[pipeline.input.prompt_bind_no_source]
+
+[pipeline.input.prompt_bind_tokenizer]
+
+[pipeline.input.prompt_bind_witness]
+
+[pipeline.input.schedule]
+
+[pipeline.input.sequence_check_decoder]
+
+[pipeline.input.sequence_check_descriptor]
+
+[pipeline.input.sequence_check_empty_edge]
+
+[pipeline.input.sequence_check_head]
+
+[pipeline.input.sequence_check_witness]
+
+[pipeline.input.text_digest]
+
+[[pipeline.stage]]
+name = "prompt_bind_p0"
+project = "/home/amcas/Development/iris/raster-stages/prompt-bind"
+inputs.descriptor = { input = "sequence_check_descriptor" }
+inputs.tokenizer = { input = "prompt_bind_tokenizer" }
+inputs.witness = { input = "prompt_bind_witness" }
+inputs.text = { input = "prompt_text", index = "0" }
+inputs.config = { input = "config" }
+inputs.schedule = { input = "schedule" }
+inputs.text_digest = { input = "text_digest" }
+inputs.source = { input = "prompt_bind_no_source" }
+inputs.previous = { input = "prompt_bind_empty_prompt" }
+
+[[pipeline.stage]]
+name = "prompt_check_p0"
+project = "/home/amcas/Development/iris/raster-stages/prompt-check"
+inputs.tokenizer = { input = "prompt_bind_tokenizer" }
+inputs.witness = { input = "prompt_bind_witness" }
+inputs.bound = { from = "prompt_bind_p0" }
+inputs.previous = { input = "prompt_bind_empty_prompt" }
+inputs.marks = { input = "prompt_marks", index = "0" }
+
+[[pipeline.stage]]
+name = "embed_p0"
+project = "/home/amcas/Development/iris/raster-stages/input-embedding"
+inputs.prompt = { from = "prompt_check_p0" }
+inputs.claimed = { input = "input_embedding_no_claim" }
+inputs.previous = { input = "input_embedding_empty_sequence" }
+inputs.embedding = { input = "input_embedding_embedding" }
+inputs.witness = { input = "input_embedding_witness" }
+
+[[pipeline.repeat]]
+name = "prompt"
+index = "j"
+start = 1
+count = { len = "prompt_text" }
+
+  [[pipeline.repeat.stage]]
+name = "prompt_bind_p{j}"
+project = "/home/amcas/Development/iris/raster-stages/prompt-bind"
+inputs.descriptor = { input = "sequence_check_descriptor" }
+inputs.tokenizer = { input = "prompt_bind_tokenizer" }
+inputs.witness = { input = "prompt_bind_witness" }
+inputs.text = { input = "prompt_text", index = "{j}" }
+inputs.config = { input = "config" }
+inputs.schedule = { input = "schedule" }
+inputs.text_digest = { input = "text_digest" }
+inputs.source = { input = "prompt_bind_no_source" }
+inputs.previous = { from = "prompt_bind_p{j-1}", first = "prompt_bind_p0" }
+
+  [[pipeline.repeat.stage]]
+name = "prompt_check_p{j}"
+project = "/home/amcas/Development/iris/raster-stages/prompt-check"
+inputs.tokenizer = { input = "prompt_bind_tokenizer" }
+inputs.witness = { input = "prompt_bind_witness" }
+inputs.bound = { from = "prompt_bind_p{j}" }
+inputs.previous = { from = "prompt_check_p{j-1}", first = "prompt_check_p0" }
+inputs.marks = { input = "prompt_marks", index = "{j}" }
+
+  [[pipeline.repeat.stage]]
+name = "embed_p{j}"
+project = "/home/amcas/Development/iris/raster-stages/input-embedding"
+inputs.prompt = { from = "prompt_check_p{j}" }
+inputs.claimed = { input = "input_embedding_no_claim" }
+inputs.previous = { from = "embed_p{j-1}", first = "embed_p0" }
+inputs.embedding = { input = "input_embedding_embedding" }
+inputs.witness = { input = "input_embedding_witness" }
+
+[[pipeline.repeat]]
+name = "claimed_embed"
+index = "k"
+count = { len = "claimed_ids" }
+
+  [[pipeline.repeat.stage]]
+name = "embed_c{k}"
+project = "/home/amcas/Development/iris/raster-stages/input-embedding"
+inputs.prompt = { input = "input_embedding_no_prompt" }
+inputs.claimed = { input = "claimed_ids", index = "{k}" }
+inputs.previous = { from = "embed_c{k-1}", first = "embed_p{last(prompt_text)}" }
+inputs.embedding = { input = "input_embedding_embedding" }
+inputs.witness = { input = "input_embedding_witness" }
+
+[[pipeline.repeat]]
+name = "layers"
+index = "l"
+start = 0
+count = 24
+
+  [[pipeline.repeat.stage]]
+name = "aux_p{j}_l{l}"
+index = "j"
+count = { len = "prompt_text" }
+project = "/home/amcas/Development/iris/raster-stages/prefill-prepare-aux"
+inputs.embedded = { from = "embed_p{j}" }
+inputs.layer = { input = "aux_layer", index = "{l}" }
+inputs.witness = { input = "aux_witness", index = "{l}" }
+
+  [[pipeline.repeat.stage]]
+name = "aux_c{k}_l{l}"
+index = "k"
+count = { len = "claimed_ids" }
+project = "/home/amcas/Development/iris/raster-stages/prefill-prepare-aux"
+inputs.embedded = { from = "embed_c{k}" }
+inputs.layer = { input = "aux_layer", index = "{l}" }
+inputs.witness = { input = "aux_witness", index = "{l}" }
+
+  [[pipeline.repeat.stage]]
+name = "range_p0_l{l}"
+project = "/home/amcas/Development/iris/raster-stages/prefill-range"
+inputs.activations = { from = "range_p0_l{l-1}", first = "embed_p0" }
+inputs.prior_kv = { input = "input_embedding_empty_sequence" }
+inputs.donor_a_kv = { input = "input_embedding_empty_sequence" }
+inputs.donor_b_kv = { input = "input_embedding_empty_sequence" }
+inputs.ple = { from = "aux_p0_l{l}" }
+inputs.layer = { input = "transformer_layer", index = "{l}" }
+
+  [[pipeline.repeat.stage]]
+name = "range_p{j}_l{l}"
+index = "j"
+start = 1
+count = { len = "prompt_text" }
+project = "/home/amcas/Development/iris/raster-stages/prefill-range"
+inputs.activations = { from = "range_p{j}_l{l-1}", first = "embed_p{j}" }
+inputs.prior_kv = { from = "range_p{j-1}_l{l}", first = "range_p0_l{l}" }
+inputs.donor_a_kv = { input = "input_embedding_empty_sequence" }
+inputs.donor_b_kv = { input = "input_embedding_empty_sequence" }
+inputs.ple = { from = "aux_p{j}_l{l}" }
+inputs.layer = { input = "transformer_layer", index = "{l}" }
+
+  [[pipeline.repeat.stage]]
+name = "range_c{k}_l{l}"
+index = "k"
+count = { len = "claimed_ids" }
+project = "/home/amcas/Development/iris/raster-stages/prefill-range"
+inputs.activations = { from = "range_c{k}_l{l-1}", first = "embed_c{k}" }
+inputs.prior_kv = { from = "range_c{k-1}_l{l}", first = "range_p{last(prompt_text)}_l{l}" }
+inputs.donor_a_kv = { input = "input_embedding_empty_sequence" }
+inputs.donor_b_kv = { input = "input_embedding_empty_sequence" }
+inputs.ple = { from = "aux_c{k}_l{l}" }
+inputs.layer = { input = "transformer_layer", index = "{l}" }
+
+[[pipeline.repeat]]
+name = "shared_layers"
+index = "l"
+start = 24
+count = 18
+
+  [[pipeline.repeat.stage]]
+name = "aux_p{j}_l{l}"
+index = "j"
+count = { len = "prompt_text" }
+project = "/home/amcas/Development/iris/raster-stages/prefill-prepare-aux"
+inputs.embedded = { from = "embed_p{j}" }
+inputs.layer = { input = "aux_layer", index = "{l}" }
+inputs.witness = { input = "aux_witness", index = "{l}" }
+
+  [[pipeline.repeat.stage]]
+name = "aux_c{k}_l{l}"
+index = "k"
+count = { len = "claimed_ids" }
+project = "/home/amcas/Development/iris/raster-stages/prefill-prepare-aux"
+inputs.embedded = { from = "embed_c{k}" }
+inputs.layer = { input = "aux_layer", index = "{l}" }
+inputs.witness = { input = "aux_witness", index = "{l}" }
+
+  [[pipeline.repeat.stage]]
+name = "range_p0_l{l}"
+project = "/home/amcas/Development/iris/raster-stages/prefill-range"
+inputs.activations = { from = "range_p0_l{l-1}", first = "range_p0_l23" }
+inputs.prior_kv = { input = "input_embedding_empty_sequence" }
+inputs.donor_a_kv = { from = "range_p0_l22" }
+inputs.donor_b_kv = { from = "range_p0_l23" }
+inputs.ple = { from = "aux_p0_l{l}" }
+inputs.layer = { input = "transformer_layer", index = "{l}" }
+
+  [[pipeline.repeat.stage]]
+name = "range_p{j}_l{l}"
+index = "j"
+start = 1
+count = { len = "prompt_text" }
+project = "/home/amcas/Development/iris/raster-stages/prefill-range"
+inputs.activations = { from = "range_p{j}_l{l-1}", first = "range_p{j}_l23" }
+inputs.prior_kv = { from = "range_p{j-1}_l{l}", first = "range_p0_l{l}" }
+inputs.donor_a_kv = { from = "range_p{j}_l22" }
+inputs.donor_b_kv = { from = "range_p{j}_l23" }
+inputs.ple = { from = "aux_p{j}_l{l}" }
+inputs.layer = { input = "transformer_layer", index = "{l}" }
+
+  [[pipeline.repeat.stage]]
+name = "range_c{k}_l{l}"
+index = "k"
+count = { len = "claimed_ids" }
+project = "/home/amcas/Development/iris/raster-stages/prefill-range"
+inputs.activations = { from = "range_c{k}_l{l-1}", first = "range_c{k}_l23" }
+inputs.prior_kv = { from = "range_c{k-1}_l{l}", first = "range_p{last(prompt_text)}_l{l}" }
+inputs.donor_a_kv = { from = "range_c{k}_l22" }
+inputs.donor_b_kv = { from = "range_c{k}_l23" }
+inputs.ple = { from = "aux_c{k}_l{l}" }
+inputs.layer = { input = "transformer_layer", index = "{l}" }
+
+[[pipeline.stage]]
+name = "check_c0"
+project = "/home/amcas/Development/iris/raster-stages/sequence-check"
+inputs.activations = { from = "range_c0_l41" }
+inputs.previous = { from = "range_p{last(prompt_text)}_l41" }
+inputs.prior = { input = "sequence_check_empty_edge" }
+inputs.prompt = { from = "prompt_check_p{last(prompt_text)}" }
+inputs.head = { input = "sequence_check_head" }
+inputs.decoder = { input = "sequence_check_decoder" }
+inputs.descriptor = { input = "sequence_check_descriptor" }
+inputs.witness = { input = "sequence_check_witness" }
+
+[[pipeline.repeat]]
+name = "claimed"
+index = "k"
+start = 1
+count = { len = "claimed_ids" }
+
+  [[pipeline.repeat.stage]]
+name = "check_c{k}"
+project = "/home/amcas/Development/iris/raster-stages/sequence-check"
+inputs.activations = { from = "range_c{k}_l41" }
+inputs.previous = { from = "range_c{k-1}_l41", first = "range_c0_l41" }
+inputs.prior = { from = "check_c{k-1}", first = "check_c0" }
+inputs.prompt = { from = "prompt_check_p{last(prompt_text)}" }
+inputs.head = { input = "sequence_check_head" }
+inputs.decoder = { input = "sequence_check_decoder" }
+inputs.descriptor = { input = "sequence_check_descriptor" }
+inputs.witness = { input = "sequence_check_witness" }
+
+[input.aux_witness]
 index = "l"
 path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prefill-prepare-aux/witness{l}.rastered"
 index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prefill-prepare-aux/witness{l}.rindex"
+len = 42
 commitments = [
   "fbfbcd4185f892ea1b0a8374c640f5a409f99d07d3cd088c60dfe3e11c55381c", # l0
   "2b42c9edeed5422e9a82f21bf5268aa9abf713bb80e7bd84deac5cc7e78b13f0", # l1
@@ -51,10 +334,11 @@ commitments = [
   "684262daef05d843414be8f6a42e8351869833d1288792d53877ca8c9711abfb", # l41
 ]
 
-[pipeline.input.aux_layer]
+[input.aux_layer]
 index = "l"
 path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prefill-prepare-aux/layer{l}.rastered"
 index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prefill-prepare-aux/layer{l}.rindex"
+len = 42
 commitments = [
   "a38500bc371ca42fa90795872a94d17fc855abee2ea6500b8a0c3e0b8cf80710", # l0
   "e9bd183d371621fdea5cd6b4a4136f6695ab9c5689def3e171b8852247f2e968", # l1
@@ -100,10 +384,11 @@ commitments = [
   "8d0e2218860ec37d2cc5d4ab7038c47b0b5cedd9aae92f9c26310ef819a19312", # l41
 ]
 
-[pipeline.input.transformer_layer]
+[input.transformer_layer]
 index = "l"
 path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prefill-range/layer{l}.rastered"
 index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prefill-range/layer{l}.rindex"
+len = 42
 commitments = [
   "d2cc13015de7ba2890388f6c5be7a437b05e365de34e7cd78a7b9bdd80f6eb4b", # l0
   "fbcb5be8bda343859dbd363151761b5d6b522f18474164b3ef88fc747e7d416e", # l1
@@ -149,250 +434,72 @@ commitments = [
   "a7bb06929c8f1b6cd9be3799e555ac5f9e4118d9b3ec44714ee10060acac7f2d", # l41
 ]
 
-[pipeline.input.prompt_text]
-index = "j"
-path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/text_{j}.rastered"
-index_path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/text_{j}.rindex"
-commitments = []
+[input.input_embedding_embedding]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/embedding.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/embedding.rindex"
+commitment = "791b6445ab47b4b64a93dafafab3c307b07c9f2fe346b94a2d4be0d4c425b79b"
 
-[pipeline.input.prompt_marks]
-index = "j"
-path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/marks_{j}.rastered"
-index_path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/marks_{j}.rindex"
-commitments = []
+[input.input_embedding_empty_sequence]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rindex"
+commitment = "d97f5a8b57bac05ed741197bcd4007c27b2eab1d3e14455df1b011ab778df6fc"
 
-[pipeline.input.claimed_ids]
-index = "k"
-path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/claimed_{k}.rastered"
-index_path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/claimed_{k}.rindex"
-commitments = []
+[input.input_embedding_no_claim]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/no_claim.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/no_claim.rindex"
+commitment = "94f6d7424f2abc4846e1e7b1cf592ea061ee6d9841b31ac1e040e6dd917f87b0"
 
-[[pipeline.stage]]
-name = "prompt_bind_p0"
-project = "/home/amcas/Development/iris/raster-stages/prompt-bind"
-inputs.descriptor = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/descriptor.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/descriptor.rindex", commitment = "34a3a7331f54ec8c617b4597e0250b29453ffae64687f6ead2ccfae592e76f8d" } }
-inputs.tokenizer = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/tokenizer.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/tokenizer.rindex", commitment = "fd8a40ee67edf1f97776b9dbef696d1bd3da56abadebbc046d7f75de9d9cd5bb" } }
-inputs.witness = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/witness.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/witness.rindex", commitment = "27793cdef029dc30b69b3bbf86270b41dda24a69495a386897d665e1265084c3" } }
-inputs.text = { input = "prompt_text_0" }
-inputs.config = { external = { path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/config.rastered", index_path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/config.rindex", commitment = "0000000000000000000000000000000000000000000000000000000000000000" } }
-inputs.schedule = { external = { path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/schedule.rastered", index_path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/schedule.rindex", commitment = "0000000000000000000000000000000000000000000000000000000000000000" } }
-inputs.text_digest = { external = { path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/text_digest.rastered", index_path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/text_digest.rindex", commitment = "0000000000000000000000000000000000000000000000000000000000000000" } }
-inputs.source = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/no_source.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/no_source.rindex", commitment = "03fb66a51c44fd0df71a12e9fa3d2e5aadfd3789612658d4fdc4caac5051c954" } }
-inputs.previous = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/empty_prompt.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/empty_prompt.rindex", commitment = "ea2af99aadc696a83262ee549ec1541fb2e31fbf67950993b277d36e54b67b7c" } }
+[input.input_embedding_no_prompt]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/no_prompt.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/no_prompt.rindex"
+commitment = "ea2af99aadc696a83262ee549ec1541fb2e31fbf67950993b277d36e54b67b7c"
 
-[[pipeline.stage]]
-name = "prompt_check_p0"
-project = "/home/amcas/Development/iris/raster-stages/prompt-check"
-inputs.tokenizer = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/tokenizer.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/tokenizer.rindex", commitment = "fd8a40ee67edf1f97776b9dbef696d1bd3da56abadebbc046d7f75de9d9cd5bb" } }
-inputs.witness = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/witness.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/witness.rindex", commitment = "27793cdef029dc30b69b3bbf86270b41dda24a69495a386897d665e1265084c3" } }
-inputs.bound = { from = "prompt_bind_p0" }
-inputs.previous = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/empty_prompt.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/empty_prompt.rindex", commitment = "ea2af99aadc696a83262ee549ec1541fb2e31fbf67950993b277d36e54b67b7c" } }
-inputs.marks = { input = "prompt_marks_0" }
+[input.input_embedding_witness]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/witness.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/witness.rindex"
+commitment = "4ff694a3b6ce43abefe1d88f9126ddfd1139a7576ff58506a19af855bfbde4e8"
 
-[[pipeline.stage]]
-name = "embed_p0"
-project = "/home/amcas/Development/iris/raster-stages/input-embedding"
-inputs.prompt = { from = "prompt_check_p0" }
-inputs.claimed = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/no_claim.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/no_claim.rindex", commitment = "94f6d7424f2abc4846e1e7b1cf592ea061ee6d9841b31ac1e040e6dd917f87b0" } }
-inputs.previous = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rindex", commitment = "d97f5a8b57bac05ed741197bcd4007c27b2eab1d3e14455df1b011ab778df6fc" } }
-inputs.embedding = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/embedding.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/embedding.rindex", commitment = "791b6445ab47b4b64a93dafafab3c307b07c9f2fe346b94a2d4be0d4c425b79b" } }
-inputs.witness = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/witness.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/witness.rindex", commitment = "4ff694a3b6ce43abefe1d88f9126ddfd1139a7576ff58506a19af855bfbde4e8" } }
+[input.prompt_bind_empty_prompt]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/empty_prompt.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/empty_prompt.rindex"
+commitment = "ea2af99aadc696a83262ee549ec1541fb2e31fbf67950993b277d36e54b67b7c"
 
-[[pipeline.repeat]]
-name = "prompt"
-index = "j"
-start = 1
-count = 0
+[input.prompt_bind_no_source]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/no_source.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/no_source.rindex"
+commitment = "03fb66a51c44fd0df71a12e9fa3d2e5aadfd3789612658d4fdc4caac5051c954"
 
-  [[pipeline.repeat.stage]]
-name = "prompt_bind_p{j}"
-project = "/home/amcas/Development/iris/raster-stages/prompt-bind"
-inputs.descriptor = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/descriptor.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/descriptor.rindex", commitment = "34a3a7331f54ec8c617b4597e0250b29453ffae64687f6ead2ccfae592e76f8d" } }
-inputs.tokenizer = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/tokenizer.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/tokenizer.rindex", commitment = "fd8a40ee67edf1f97776b9dbef696d1bd3da56abadebbc046d7f75de9d9cd5bb" } }
-inputs.witness = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/witness.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/witness.rindex", commitment = "27793cdef029dc30b69b3bbf86270b41dda24a69495a386897d665e1265084c3" } }
-inputs.text = { input = "prompt_text_{j}" }
-inputs.config = { external = { path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/config.rastered", index_path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/config.rindex", commitment = "0000000000000000000000000000000000000000000000000000000000000000" } }
-inputs.schedule = { external = { path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/schedule.rastered", index_path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/schedule.rindex", commitment = "0000000000000000000000000000000000000000000000000000000000000000" } }
-inputs.text_digest = { external = { path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/text_digest.rastered", index_path = "/home/amcas/Development/iris/target/iwebs/run-prompt-placeholder/text_digest.rindex", commitment = "0000000000000000000000000000000000000000000000000000000000000000" } }
-inputs.source = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/no_source.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/no_source.rindex", commitment = "03fb66a51c44fd0df71a12e9fa3d2e5aadfd3789612658d4fdc4caac5051c954" } }
-inputs.previous = { from = "prompt_bind_p{j-1}", first = "prompt_bind_p0" }
+[input.prompt_bind_tokenizer]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/tokenizer.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/tokenizer.rindex"
+commitment = "fd8a40ee67edf1f97776b9dbef696d1bd3da56abadebbc046d7f75de9d9cd5bb"
 
-  [[pipeline.repeat.stage]]
-name = "prompt_check_p{j}"
-project = "/home/amcas/Development/iris/raster-stages/prompt-check"
-inputs.tokenizer = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/tokenizer.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/tokenizer.rindex", commitment = "fd8a40ee67edf1f97776b9dbef696d1bd3da56abadebbc046d7f75de9d9cd5bb" } }
-inputs.witness = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/witness.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/witness.rindex", commitment = "27793cdef029dc30b69b3bbf86270b41dda24a69495a386897d665e1265084c3" } }
-inputs.bound = { from = "prompt_bind_p{j}" }
-inputs.previous = { from = "prompt_check_p{j-1}", first = "prompt_check_p0" }
-inputs.marks = { input = "prompt_marks_{j}" }
+[input.prompt_bind_witness]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/witness.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/prompt-bind/witness.rindex"
+commitment = "27793cdef029dc30b69b3bbf86270b41dda24a69495a386897d665e1265084c3"
 
-  [[pipeline.repeat.stage]]
-name = "embed_p{j}"
-project = "/home/amcas/Development/iris/raster-stages/input-embedding"
-inputs.prompt = { from = "prompt_check_p{j}" }
-inputs.claimed = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/no_claim.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/no_claim.rindex", commitment = "94f6d7424f2abc4846e1e7b1cf592ea061ee6d9841b31ac1e040e6dd917f87b0" } }
-inputs.previous = { from = "embed_p{j-1}", first = "embed_p0" }
-inputs.embedding = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/embedding.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/embedding.rindex", commitment = "791b6445ab47b4b64a93dafafab3c307b07c9f2fe346b94a2d4be0d4c425b79b" } }
-inputs.witness = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/witness.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/witness.rindex", commitment = "4ff694a3b6ce43abefe1d88f9126ddfd1139a7576ff58506a19af855bfbde4e8" } }
+[input.sequence_check_decoder]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/decoder.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/decoder.rindex"
+commitment = "ff7262af390d1a802cd95097b455a1ed9671b819ddba6b5726fc221fd3f16c6b"
 
-[[pipeline.repeat]]
-name = "claimed_embed"
-index = "k"
-count = 0
+[input.sequence_check_descriptor]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/descriptor.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/descriptor.rindex"
+commitment = "34a3a7331f54ec8c617b4597e0250b29453ffae64687f6ead2ccfae592e76f8d"
 
-  [[pipeline.repeat.stage]]
-name = "embed_c{k}"
-project = "/home/amcas/Development/iris/raster-stages/input-embedding"
-inputs.prompt = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/no_prompt.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/no_prompt.rindex", commitment = "ea2af99aadc696a83262ee549ec1541fb2e31fbf67950993b277d36e54b67b7c" } }
-inputs.claimed = { input = "claimed_ids_{k}" }
-inputs.previous = { from = "embed_c{k-1}", first = "embed_p@LAST_PROMPT_RANGE@" }
-inputs.embedding = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/embedding.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/embedding.rindex", commitment = "791b6445ab47b4b64a93dafafab3c307b07c9f2fe346b94a2d4be0d4c425b79b" } }
-inputs.witness = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/witness.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/witness.rindex", commitment = "4ff694a3b6ce43abefe1d88f9126ddfd1139a7576ff58506a19af855bfbde4e8" } }
+[input.sequence_check_empty_edge]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/empty_edge.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/empty_edge.rindex"
+commitment = "bcd688b2f13ba3a589e34d64f0d1c7c47400dd0ac8ea97bffd9f83f9d0a39dba"
 
-[[pipeline.repeat]]
-name = "layers"
-index = "l"
-start = 0
-count = 24
+[input.sequence_check_head]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/head.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/head.rindex"
+commitment = "212a764e67e09b117224aa3e7fae675843b0237ad20159339940e813762f0c2e"
 
-  [[pipeline.repeat.stage]]
-name = "aux_p{j}_l{l}"
-index = "j"
-count = 0
-project = "/home/amcas/Development/iris/raster-stages/prefill-prepare-aux"
-inputs.embedded = { from = "embed_p{j}" }
-inputs.layer = { input = "aux_layer_{l}" }
-inputs.witness = { input = "aux_witness_{l}" }
-
-  [[pipeline.repeat.stage]]
-name = "aux_c{k}_l{l}"
-index = "k"
-count = 0
-project = "/home/amcas/Development/iris/raster-stages/prefill-prepare-aux"
-inputs.embedded = { from = "embed_c{k}" }
-inputs.layer = { input = "aux_layer_{l}" }
-inputs.witness = { input = "aux_witness_{l}" }
-
-  [[pipeline.repeat.stage]]
-name = "range_p0_l{l}"
-project = "/home/amcas/Development/iris/raster-stages/prefill-range"
-inputs.activations = { from = "range_p0_l{l-1}", first = "embed_p0" }
-inputs.prior_kv = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rindex", commitment = "d97f5a8b57bac05ed741197bcd4007c27b2eab1d3e14455df1b011ab778df6fc" } }
-inputs.donor_a_kv = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rindex", commitment = "d97f5a8b57bac05ed741197bcd4007c27b2eab1d3e14455df1b011ab778df6fc" } }
-inputs.donor_b_kv = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rindex", commitment = "d97f5a8b57bac05ed741197bcd4007c27b2eab1d3e14455df1b011ab778df6fc" } }
-inputs.ple = { from = "aux_p0_l{l}" }
-inputs.layer = { input = "transformer_layer_{l}" }
-
-  [[pipeline.repeat.stage]]
-name = "range_p{j}_l{l}"
-index = "j"
-start = 1
-count = 0
-project = "/home/amcas/Development/iris/raster-stages/prefill-range"
-inputs.activations = { from = "range_p{j}_l{l-1}", first = "embed_p{j}" }
-inputs.prior_kv = { from = "range_p{j-1}_l{l}", first = "range_p0_l{l}" }
-inputs.donor_a_kv = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rindex", commitment = "d97f5a8b57bac05ed741197bcd4007c27b2eab1d3e14455df1b011ab778df6fc" } }
-inputs.donor_b_kv = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rindex", commitment = "d97f5a8b57bac05ed741197bcd4007c27b2eab1d3e14455df1b011ab778df6fc" } }
-inputs.ple = { from = "aux_p{j}_l{l}" }
-inputs.layer = { input = "transformer_layer_{l}" }
-
-  [[pipeline.repeat.stage]]
-name = "range_c{k}_l{l}"
-index = "k"
-count = 0
-project = "/home/amcas/Development/iris/raster-stages/prefill-range"
-inputs.activations = { from = "range_c{k}_l{l-1}", first = "embed_c{k}" }
-inputs.prior_kv = { from = "range_c{k-1}_l{l}", first = "range_p@LAST_PROMPT_RANGE@_l{l}" }
-inputs.donor_a_kv = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rindex", commitment = "d97f5a8b57bac05ed741197bcd4007c27b2eab1d3e14455df1b011ab778df6fc" } }
-inputs.donor_b_kv = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rindex", commitment = "d97f5a8b57bac05ed741197bcd4007c27b2eab1d3e14455df1b011ab778df6fc" } }
-inputs.ple = { from = "aux_c{k}_l{l}" }
-inputs.layer = { input = "transformer_layer_{l}" }
-
-[[pipeline.repeat]]
-name = "shared_layers"
-index = "l"
-start = 24
-count = 18
-
-  [[pipeline.repeat.stage]]
-name = "aux_p{j}_l{l}"
-index = "j"
-count = 0
-project = "/home/amcas/Development/iris/raster-stages/prefill-prepare-aux"
-inputs.embedded = { from = "embed_p{j}" }
-inputs.layer = { input = "aux_layer_{l}" }
-inputs.witness = { input = "aux_witness_{l}" }
-
-  [[pipeline.repeat.stage]]
-name = "aux_c{k}_l{l}"
-index = "k"
-count = 0
-project = "/home/amcas/Development/iris/raster-stages/prefill-prepare-aux"
-inputs.embedded = { from = "embed_c{k}" }
-inputs.layer = { input = "aux_layer_{l}" }
-inputs.witness = { input = "aux_witness_{l}" }
-
-  [[pipeline.repeat.stage]]
-name = "range_p0_l{l}"
-project = "/home/amcas/Development/iris/raster-stages/prefill-range"
-inputs.activations = { from = "range_p0_l{l-1}", first = "range_p0_l23" }
-inputs.prior_kv = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/input-embedding/empty_sequence.rindex", commitment = "d97f5a8b57bac05ed741197bcd4007c27b2eab1d3e14455df1b011ab778df6fc" } }
-inputs.donor_a_kv = { from = "range_p0_l22" }
-inputs.donor_b_kv = { from = "range_p0_l23" }
-inputs.ple = { from = "aux_p0_l{l}" }
-inputs.layer = { input = "transformer_layer_{l}" }
-
-  [[pipeline.repeat.stage]]
-name = "range_p{j}_l{l}"
-index = "j"
-start = 1
-count = 0
-project = "/home/amcas/Development/iris/raster-stages/prefill-range"
-inputs.activations = { from = "range_p{j}_l{l-1}", first = "range_p{j}_l23" }
-inputs.prior_kv = { from = "range_p{j-1}_l{l}", first = "range_p0_l{l}" }
-inputs.donor_a_kv = { from = "range_p{j}_l22" }
-inputs.donor_b_kv = { from = "range_p{j}_l23" }
-inputs.ple = { from = "aux_p{j}_l{l}" }
-inputs.layer = { input = "transformer_layer_{l}" }
-
-  [[pipeline.repeat.stage]]
-name = "range_c{k}_l{l}"
-index = "k"
-count = 0
-project = "/home/amcas/Development/iris/raster-stages/prefill-range"
-inputs.activations = { from = "range_c{k}_l{l-1}", first = "range_c{k}_l23" }
-inputs.prior_kv = { from = "range_c{k-1}_l{l}", first = "range_p@LAST_PROMPT_RANGE@_l{l}" }
-inputs.donor_a_kv = { from = "range_c{k}_l22" }
-inputs.donor_b_kv = { from = "range_c{k}_l23" }
-inputs.ple = { from = "aux_c{k}_l{l}" }
-inputs.layer = { input = "transformer_layer_{l}" }
-
-[[pipeline.stage]]
-name = "check_c0"
-project = "/home/amcas/Development/iris/raster-stages/sequence-check"
-inputs.activations = { from = "range_c0_l41" }
-inputs.previous = { from = "range_p@LAST_PROMPT_RANGE@_l41" }
-inputs.prior = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/empty_edge.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/empty_edge.rindex", commitment = "bcd688b2f13ba3a589e34d64f0d1c7c47400dd0ac8ea97bffd9f83f9d0a39dba" } }
-inputs.prompt = { from = "prompt_check_p@LAST_PROMPT_RANGE@" }
-inputs.head = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/head.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/head.rindex", commitment = "212a764e67e09b117224aa3e7fae675843b0237ad20159339940e813762f0c2e" } }
-inputs.decoder = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/decoder.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/decoder.rindex", commitment = "ff7262af390d1a802cd95097b455a1ed9671b819ddba6b5726fc221fd3f16c6b" } }
-inputs.descriptor = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/descriptor.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/descriptor.rindex", commitment = "34a3a7331f54ec8c617b4597e0250b29453ffae64687f6ead2ccfae592e76f8d" } }
-inputs.witness = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/witness.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/witness.rindex", commitment = "e37831a997f2dbb0c137197851e48688e795dd87f5b1ed0ba0b5f935104f6adc" } }
-
-[[pipeline.repeat]]
-name = "claimed"
-index = "k"
-start = 1
-count = 0
-
-  [[pipeline.repeat.stage]]
-name = "check_c{k}"
-project = "/home/amcas/Development/iris/raster-stages/sequence-check"
-inputs.activations = { from = "range_c{k}_l41" }
-inputs.previous = { from = "range_c{k-1}_l41", first = "range_c0_l41" }
-inputs.prior = { from = "check_c{k-1}", first = "check_c0" }
-inputs.prompt = { from = "prompt_check_p@LAST_PROMPT_RANGE@" }
-inputs.head = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/head.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/head.rindex", commitment = "212a764e67e09b117224aa3e7fae675843b0237ad20159339940e813762f0c2e" } }
-inputs.decoder = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/decoder.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/decoder.rindex", commitment = "ff7262af390d1a802cd95097b455a1ed9671b819ddba6b5726fc221fd3f16c6b" } }
-inputs.descriptor = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/descriptor.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/descriptor.rindex", commitment = "34a3a7331f54ec8c617b4597e0250b29453ffae64687f6ead2ccfae592e76f8d" } }
-inputs.witness = { external = { path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/witness.rastered", index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/witness.rindex", commitment = "e37831a997f2dbb0c137197851e48688e795dd87f5b1ed0ba0b5f935104f6adc" } }
+[input.sequence_check_witness]
+path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/witness.rastered"
+index_path = "/home/amcas/Development/iris/runtime/model-artifacts/gemma-4-E4B-q8/raster/sequence-check/witness.rindex"
+commitment = "e37831a997f2dbb0c137197851e48688e795dd87f5b1ed0ba0b5f935104f6adc"

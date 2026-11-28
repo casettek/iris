@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use raster_core::pipeline::PipelineCommitment;
+use raster_core::pipeline_structure::commitment::PipelineClaim;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -14,6 +14,9 @@ pub const CHECKPOINT_LIST_JSON: &str = "checkpoint_list.json";
 pub const CHECKPOINTS_TXT: &str = "checkpoints.txt";
 pub const CHECKPOINT_HASHES_TXT: &str = CHECKPOINTS_TXT;
 pub const EXECUTION_TIMES_JSON: &str = "execution-times.json";
+/// The claim a Raster run of a pipeline writes into its directory: the header
+/// and the leaves it commits to, every checkpoint and every input value.
+pub const RASTER_PIPELINE_CLAIM: &str = "pipeline-claim";
 /// Written into a stage directory by the native runner: the program identity
 /// the stage project has locked, which is the program a Raster replay of the
 /// stage runs.
@@ -316,19 +319,20 @@ fn read_stage_program(stage_dir: &Path) -> Result<StageProgramDocument> {
 }
 
 /// Read the run's recorded order independently of optional timing reports.
-/// Current Raster writes an ordered pipeline commitment even in no-auth mode;
-/// pipeline-native and older Raster runs record their order in execution times.
-/// A malformed commitment is an error, never a reason to use another inventory.
+/// A Raster run writes its claim, header and leaves, even in no-auth mode: the
+/// leaves are the checkpoints in order. Pipeline-native runs record their
+/// order in execution times. A malformed claim is an error, never a reason to
+/// use another inventory.
 pub fn read_stage_order(pipeline_dir: &Path) -> Result<Option<Vec<String>>> {
-    let commitment_path = pipeline_dir.join("pipeline-commitment");
-    if commitment_path.exists() {
-        let bytes = fs::read(&commitment_path)
-            .with_context(|| format!("failed to read {}", commitment_path.display()))?;
-        let pipeline: PipelineCommitment = postcard::from_bytes(&bytes)
-            .with_context(|| format!("failed to parse {}", commitment_path.display()))?;
+    let claim_path = pipeline_dir.join(RASTER_PIPELINE_CLAIM);
+    if claim_path.exists() {
+        let bytes = fs::read(&claim_path)
+            .with_context(|| format!("failed to read {}", claim_path.display()))?;
+        let claim: PipelineClaim = postcard::from_bytes(&bytes)
+            .with_context(|| format!("failed to parse {}", claim_path.display()))?;
         return Ok(Some(
-            pipeline
-                .stages
+            claim
+                .checkpoints
                 .into_iter()
                 .map(|stage| stage.name)
                 .collect(),

@@ -85,13 +85,13 @@ pub(super) fn read_boundaries(
     expected: &[String],
     native_run: bool,
 ) -> Result<BTreeMap<String, Boundary>> {
-    // Current Raster also writes public pipeline-commitment metadata in no-auth
+    // Current Raster also writes its public pipeline claim in no-auth
     // mode. Only per-stage execution traces/commit.bin imply authentication.
     let names = if native_run {
         procedure_definition::read_json::<Vec<String>>(&dir.join("boundary-order.json"))?
     } else {
         procedure_definition::read_stage_order(dir)?.context(
-            "missing recorded stage inventory: expected pipeline-commitment or execution-times.json",
+            "missing recorded stage inventory: expected pipeline-claim or execution-times.json",
         )?
     };
     check_inventory(expected, &names)?;
@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn no_auth_allows_public_pipeline_metadata_but_rejects_execution_traces() {
-        use raster::core::pipeline::{PipelineCommitment, PipelineShape, StageCheckpoint};
+        use raster::core::pipeline_structure::commitment::{PipelineClaim, StageCheckpoint};
         raster::init();
         let dir = std::env::temp_dir().join(format!("parity-no-auth-{}", std::process::id()));
         let stage = dir.join("prompt_prepare");
@@ -454,33 +454,39 @@ mod tests {
             &json!({"output": {"commitment": root}}),
         )
         .unwrap();
-        let mut pipeline = PipelineCommitment {
-            stages: vec![StageCheckpoint {
-                name: "prompt_prepare".into(),
-                program_commitment: vec![],
-                input_manifest_commitment: vec![],
-                input_bindings: Default::default(),
-                output_payload_commitment: vec![],
-                output_structural_commitment: vec![],
-            }],
-            shape: PipelineShape {
-                spec_digest: vec![],
-                repeats: vec![],
-            },
+        let stage_checkpoint = || StageCheckpoint {
+            name: "prompt_prepare".into(),
+            program_commitment: vec![],
+            input_manifest_commitment: vec![],
+            output_payload_commitment: vec![],
+            output_structural_commitment: vec![],
         };
-        let commitment = dir.join("pipeline-commitment");
-        fs::write(&commitment, postcard::to_allocvec(&pipeline).unwrap()).unwrap();
+        let claim_of = |stages: Vec<StageCheckpoint>| {
+            PipelineClaim::new([0; 32], Default::default(), vec![], 0, stages).unwrap()
+        };
+        let commitment = dir.join(procedure_definition::RASTER_PIPELINE_CLAIM);
+        fs::write(
+            &commitment,
+            postcard::to_allocvec(&claim_of(vec![stage_checkpoint()])).unwrap(),
+        )
+        .unwrap();
         let expected = vec!["prompt_prepare".to_string()];
         assert!(!dir.join("execution-times.json").exists());
         read_boundaries(&dir, &expected, false).unwrap();
-        pipeline.stages.push(pipeline.stages[0].clone());
-        fs::write(&commitment, postcard::to_allocvec(&pipeline).unwrap()).unwrap();
+        fs::write(
+            &commitment,
+            postcard::to_allocvec(&claim_of(vec![stage_checkpoint(), stage_checkpoint()])).unwrap(),
+        )
+        .unwrap();
         assert!(read_boundaries(&dir, &expected, false)
             .unwrap_err()
             .to_string()
             .contains("duplicate boundary"));
-        pipeline.stages.pop();
-        fs::write(&commitment, postcard::to_allocvec(&pipeline).unwrap()).unwrap();
+        fs::write(
+            &commitment,
+            postcard::to_allocvec(&claim_of(vec![stage_checkpoint()])).unwrap(),
+        )
+        .unwrap();
         fs::write(stage.join("commit.bin"), b"execution commitment").unwrap();
         assert!(read_boundaries(&dir, &expected, false)
             .unwrap_err()

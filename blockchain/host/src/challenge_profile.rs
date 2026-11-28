@@ -228,13 +228,12 @@ pub fn run(args: ProfileArgs) -> Result<PathBuf> {
         .run_manifest_path
         .as_ref()
         .context("missing run manifest")?;
-    inference_manifest::verify_file_sha256(
+    crate::challenge::verify_run_pipeline_sha256(
         manifest,
         prepared
             .run_manifest_sha256
             .as_ref()
             .context("missing run hash")?,
-        "frozen run",
     )?;
     for inference in &prepared.inferences {
         inference_manifest::verify_file_sha256(

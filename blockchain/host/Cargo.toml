@@ -25,7 +25,7 @@ raster = { path = "../../../raster/crates/raster" }
 raster-analysis = { path = "../../../raster/crates/raster-analysis" }
 raster-backend-risc0 = { path = "../../../raster/crates/raster-backend-risc0" }
 raster-compiler = { path = "../../../raster/crates/raster-compiler" }
-raster-core = { path = "../../../raster/crates/raster-core" }
+raster-core = { path = "../../../raster/crates/raster-core", features = ["pipeline-structure"] }
 raster-prover = { path = "../../../raster/crates/raster-prover" }
 raster-runtime = { path = "../../../raster/crates/raster-runtime" }
 result-phase = { path = "../../phases/result" }

@@ -6,6 +6,7 @@
 //! `docs/issues/short-stage-fault-window.md`), so the scenario only checks that
 //! recomputation finds it.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -14,6 +15,7 @@ use anyhow::{ensure, Context, Result};
 use blockchain_rules::checks::{dispute_digest, settlement, stage_challenge, Settlement};
 use inference_manifest::{file_sha256, ModelManifest};
 use inference_prompt::RunConfig;
+use procedure_definition::pipeline_manifest::{self, InputValue, PipelineManifest};
 use procedure_definition::{
     build_checkpoint_list, checkpoint_hashes, read_checkpoint_list, read_json,
     write_checkpoint_hashes, CheckpointList,
@@ -877,12 +879,10 @@ fn dispute_tie(
     .with_context(|| {
         format!("`{name}`: no Raster challenge can be built from the claimed checkpoint")
     })?;
-    let admitted = raster_prover::challenge::verify_challenge(&challenge)
+    let admitted = blockchain_host::stage_challenge::verify_challenge(&challenge)
         .map_err(|refusal| anyhow::anyhow!("`{name}`: Raster refuses the challenge: {refusal}"))?;
     ensure!(
-        Some(admitted.pipeline_digest) == dispute_digest(&claimed)
-            && hex::encode(&admitted.stage.program_commitment) == claimed.program_commitment
-            && hex::encode(&admitted.stage.input_manifest_commitment) == claimed.input_commitment,
+        Some(admitted.pipeline_digest) == dispute_digest(&claimed),
         "`{name}`: the admitted challenge is not about the claimed checkpoint"
     );
     // The same trace against the honest checkpoint disputes nothing, and
@@ -894,7 +894,7 @@ fn dispute_tie(
     )
     .context("no Raster challenge can be built from the honest checkpoint")?;
     ensure!(
-        raster_prover::challenge::verify_challenge(&undisputed).is_err(),
+        blockchain_host::stage_challenge::verify_challenge(&undisputed).is_err(),
         "`{name}`: Raster admitted a challenge that disputes nothing"
     );
     outcome["raster_admits"] = json!(true);
@@ -1347,14 +1347,11 @@ fn posted_lies(
                 format!("`{name}`: no Raster challenge can be built from the lying checkpoint")
             })?;
         let admitted =
-            raster_prover::challenge::verify_challenge(&challenge).map_err(|refusal| {
+            blockchain_host::stage_challenge::verify_challenge(&challenge).map_err(|refusal| {
                 anyhow::anyhow!("`{name}`: Raster refuses the challenge: {refusal}")
             })?;
         ensure!(
-            Some(admitted.pipeline_digest) == dispute_digest(claimed)
-                && hex::encode(&admitted.stage.program_commitment) == claimed.program_commitment
-                && hex::encode(&admitted.stage.input_manifest_commitment)
-                    == claimed.input_commitment,
+            Some(admitted.pipeline_digest) == dispute_digest(claimed),
             "`{name}`: the admitted challenge is not about the lying checkpoint"
         );
         let submission = blockchain_host::claim_check::challenge_submission(
@@ -1426,6 +1423,9 @@ fn not_greedy_ids(scenario: &Scenario) -> Result<Vec<u32>> {
 }
 
 /// This model's pipeline over these inputs.
+/// A run's pipeline as these scenarios edit it: the manifest and the values
+/// of its inputs file, in one text. [`write_pipeline`] writes it as the two
+/// files it is.
 fn render(model_path: &Path, model: &ModelManifest, run: &RunInputs, dir: &Path) -> Result<String> {
     let (template_path, segment) = model.verified_raster_template(model_path)?;
     let template =
@@ -1449,7 +1449,7 @@ fn render(model_path: &Path, model: &ModelManifest, run: &RunInputs, dir: &Path)
     if run.other_text_hash {
         text_digest.input_text_sha256 = "00".repeat(32);
     }
-    render_ranged_manifest(
+    let rendered = render_ranged_manifest(
         &template,
         template_path
             .parent()
@@ -1466,7 +1466,8 @@ fn render(model_path: &Path, model: &ModelManifest, run: &RunInputs, dir: &Path)
         &procedure_prepare::write_result_forms(&[], dir)?,
         &mark_files,
         &claimed_files,
-    )
+    )?;
+    Ok(format!("{}\n{}", rendered.manifest, rendered.inputs))
 }
 
 /// The checkpoints a claimer gets from running this manifest natively.
@@ -1478,7 +1479,7 @@ fn claimed_run(
     let dir = scenario.dir.join(name);
     fs::create_dir_all(&dir)?;
     let manifest_path = dir.join("Raster.toml");
-    fs::write(&manifest_path, manifest)?;
+    write_pipeline(&manifest_path, manifest)?;
     let run = CheckpointedInferenceExecutor
         .run(CheckpointedInferenceConfig {
             base_dir: dir.clone(),
@@ -1570,6 +1571,90 @@ fn change_every_tensor(bytes: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// Writes a scenario's pipeline: the manifest, and beside it the inputs file
+/// of the values the text gives.
+fn write_pipeline(manifest_path: &Path, pipeline: &str) -> Result<()> {
+    let values = PipelineManifest::parse(pipeline)?.values;
+    fs::write(manifest_path, pipeline_manifest::without_values(pipeline))?;
+    fs::write(
+        pipeline_manifest::inputs_path(manifest_path),
+        pipeline_manifest::render_inputs(&values),
+    )?;
+    Ok(())
+}
+
+/// The pipeline with these values as a run input of its own, and the input's
+/// name: how a scenario gives one stage another value than the run does.
+fn with_values(pipeline: &str, values: Vec<InputValue>) -> Result<(String, String)> {
+    let name = format!("lie_{}", pipeline.matches("\n[input.lie_").count());
+    let len = match values.len() {
+        1 => String::new(),
+        len => format!("len = {len}\n"),
+    };
+    let stages = pipeline
+        .find("\n[[pipeline.")
+        .context("the pipeline has no stages")?;
+    let mut out = pipeline.to_string();
+    out.insert_str(stages, &format!("\n[pipeline.input.{name}]\n{len}"));
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(&pipeline_manifest::render_inputs(&BTreeMap::from([(
+        name.clone(),
+        values,
+    )])));
+    Ok((out, name))
+}
+
+/// The value a binding states inline, `{ external = { path, index_path,
+/// commitment } }`, if it states one. Raster reads no such binding: a
+/// scenario writes one to say which file a stage is to be given, and
+/// [`replace_binding`] names it as a run input.
+fn inline_value(binding: &str) -> Result<Option<InputValue>> {
+    let parsed: toml::Value = toml::from_str(&format!("binding = {binding}"))?;
+    let Some(external) = parsed["binding"].get("external") else {
+        return Ok(None);
+    };
+    let text = |key: &str| {
+        external
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(String::from)
+    };
+    Ok(Some(InputValue {
+        path: text("path").context("an inline value has no path")?,
+        index_path: text("index_path"),
+        commitment: text("commitment").context("an inline value has no commitment")?,
+    }))
+}
+
+/// The run input this table binds `key` to, by name.
+fn bound_input(pipeline: &str, table: &str, key: &str) -> Result<String> {
+    let binding = binding_value(pipeline, table, key)?;
+    let parsed: toml::Value = toml::from_str(&format!("binding = {binding}"))?;
+    ensure!(
+        parsed["binding"].get("index").is_none(),
+        "`{table}` binds `{key}` to one value of a family"
+    );
+    parsed["binding"]
+        .get("input")
+        .and_then(toml::Value::as_str)
+        .map(String::from)
+        .with_context(|| format!("`{table}` binds `{key}` to no run input: {binding}"))
+}
+
+/// The file this table's `key` is given.
+fn bound_value(pipeline: &str, table: &str, key: &str) -> Result<InputValue> {
+    let input = bound_input(pipeline, table, key)?;
+    PipelineManifest::parse(pipeline)?
+        .values
+        .get(&input)
+        .and_then(|values| values.first())
+        .cloned()
+        .with_context(|| format!("the pipeline gives `{input}` no value"))
+}
+
 /// Whether a manifest table is this stage: the repeated entry of that name,
 /// or the plain stage its range 0 is written out as.
 fn is_stage(block: &[&str], stage: &str) -> bool {
@@ -1590,7 +1675,13 @@ fn binding_value(manifest: &str, table: &str, key: &str) -> Result<String> {
 }
 
 /// The manifest with `key`'s binding replaced in every block of this stage.
+/// A value stated inline is given as a run input of its own.
 fn replace_binding(manifest: &str, stage: &str, key: &str, value: &str) -> Result<String> {
+    if let Some(value) = inline_value(value)? {
+        let (manifest, input) = with_values(manifest, vec![value])?;
+        let line = format!("inputs.{key} = {{ input = \"{input}\" }}");
+        return replace_binding_line(&manifest, stage, key, &line);
+    }
     let line = format!("inputs.{key} = {value}");
     replace_binding_line(manifest, stage, key, &line)
 }
@@ -1614,35 +1705,60 @@ fn replace_binding_line(manifest: &str, stage: &str, key: &str, line: &str) -> R
     Ok(out.join("\n") + "\n")
 }
 
-/// The manifest with this stage's `key` bound as another run binds it.
+/// The manifest with this stage's `key` given what another run gives it: the
+/// other run's value of the input the stage binds, as an input of its own, so
+/// no other stage is given it.
 fn take_binding(manifest: &str, other: &str, stage: &str, key: &str) -> Result<String> {
-    let prefix = format!("inputs.{key} =");
-    let blocks = manifest_blocks(other);
-    let line = blocks
+    let table = manifest_blocks(manifest)
         .iter()
-        .filter(|block| is_stage(block, stage))
-        .flatten()
-        .find(|line| line.trim_start().starts_with(&prefix))
-        .with_context(|| format!("no stage `{stage}` binds `{key}`"))?;
-    replace_binding_line(manifest, stage, key, line)
+        .find(|block| is_stage(block, stage))
+        .map(|block| block_name(block))
+        .with_context(|| format!("no stage `{stage}`"))?;
+    let input = bound_input(manifest, &table, key)?;
+    let values = PipelineManifest::parse(other)?
+        .values
+        .get(&input)
+        .cloned()
+        .with_context(|| format!("the other run gives `{input}` no value"))?;
+    let (manifest, input) = with_values(manifest, values)?;
+    let line = format!("inputs.{key} = {{ input = \"{input}\" }}");
+    replace_binding_line(&manifest, stage, key, &line)
 }
 
-/// The manifest with this `[pipeline.input]` table taken from another run.
+/// The manifest with this run input's values taken from another run.
+/// `header` names the input as its declaration does, `[pipeline.input.<name>]`.
 fn take_table(manifest: &str, other: &str, header: &str) -> Result<String> {
-    let blocks = manifest_blocks(other);
-    let table = blocks
-        .iter()
-        .find(|block| block[0].trim() == header)
-        .with_context(|| format!("no table {header}"))?;
-    let mut out = Vec::new();
-    for block in manifest_blocks(manifest) {
-        out.extend(if block[0].trim() == header {
-            table.clone()
+    let name = header
+        .strip_prefix("[pipeline.input.")
+        .and_then(|name| name.strip_suffix(']'))
+        .with_context(|| format!("{header} declares no run input"))?;
+    let values = PipelineManifest::parse(other)?
+        .values
+        .get(name)
+        .cloned()
+        .with_context(|| format!("the other run gives `{name}` no value"))?;
+    replace_values(manifest, name, values)
+}
+
+/// The pipeline with this run input given these values.
+fn replace_values(pipeline: &str, name: &str, values: Vec<InputValue>) -> Result<String> {
+    let header = format!("[input.{name}]");
+    let table = pipeline_manifest::render_inputs(&BTreeMap::from([(name.to_string(), values)]));
+    let mut replaced = 0;
+    let mut out = String::new();
+    for block in manifest_blocks(pipeline) {
+        if block[0].trim() == header {
+            replaced += 1;
+            out.push_str(&table);
         } else {
-            block
-        });
+            out.push_str(&(block.join("\n") + "\n"));
+        }
     }
-    Ok(out.join("\n") + "\n")
+    ensure!(
+        replaced == 1,
+        "the pipeline gives `{name}` {replaced} tables of values"
+    );
+    Ok(out)
 }
 
 /// The manifest with layers 0 and 1 of the PLE table exchanged, weights and
@@ -1668,61 +1784,45 @@ fn swapped_ple(scenario: &Scenario, manifest: &str) -> Result<String> {
             )?;
         }
     }
-    let (source, target) = (
-        source.to_str().context("path is not UTF-8")?,
-        target.to_str().context("path is not UTF-8")?,
-    );
-    let mut out = Vec::new();
-    for block in manifest_blocks(manifest) {
-        if block[0].trim() != "[pipeline.input.aux_layer]" {
-            out.extend(block.iter().map(|line| line.to_string()));
-            continue;
-        }
-        let commitment = |layer: &str| {
-            block
-                .iter()
-                .find(|line| line.trim_end().ends_with(layer))
-                .map(|line| line.to_string())
-                .with_context(|| format!("the PLE table has no commitment {layer}"))
-        };
-        let (first, second) = (commitment("# l0")?, commitment("# l1")?);
-        for line in &block {
-            out.push(if line.trim_end().ends_with("# l0") {
-                second.clone()
-            } else if line.trim_end().ends_with("# l1") {
-                first.clone()
-            } else {
-                line.replace(source, target)
-            });
-        }
-    }
-    Ok(out.join("\n") + "\n")
+    // Each layer's entry names the file that now holds the other's weights,
+    // with the commitment of what it holds.
+    let honest = PipelineManifest::parse(manifest)?
+        .values
+        .get("aux_layer")
+        .cloned()
+        .context("the pipeline gives the PLE layers no values")?;
+    let values = (0..honest.len())
+        .map(|layer| {
+            let read_as = match layer {
+                0 => 1,
+                1 => 0,
+                other => other,
+            };
+            let file = |extension: &str| {
+                target
+                    .join(format!("layer{layer}.{extension}"))
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            InputValue {
+                path: file("rastered"),
+                index_path: Some(file("rindex")),
+                commitment: honest[read_as].commitment.clone(),
+            }
+        })
+        .collect();
+    let _ = source;
+    replace_values(manifest, "aux_layer", values)
 }
 
 /// Change all complete buckets without changing any matching rule. This tests
 /// membership even when the numerical/tokenization result happens to be equal.
 fn tokenizer_substitution_binding(manifest: &str, dir: &Path) -> Result<String> {
     use sequence_check::prompt::{BpeMerge, PromptTokenizer, TokenEntry};
-    let parsed: toml::Value = toml::from_str(manifest)?;
-    let stage = parsed["pipeline"]["repeat"]
-        .as_array()
-        .context("missing repeats")?
-        .iter()
-        .filter_map(|repeat| repeat["stage"].as_array())
-        .flatten()
-        .find(|s| s["name"].as_str() == Some("prompt_bind_p{j}"))
-        .context("missing prompt bind")?;
-    let external = &stage["inputs"]["tokenizer"]["external"];
-    let data = Path::new(
-        external["path"]
-            .as_str()
-            .context("missing tokenizer path")?,
-    );
-    let index = Path::new(
-        external["index_path"]
-            .as_str()
-            .context("missing tokenizer index")?,
-    );
+    let bound = bound_value(manifest, "prompt_bind_p{j}", "tokenizer")?;
+    let data = Path::new(&bound.path);
+    let index_path = bound.index_path.context("missing tokenizer index")?;
+    let index = Path::new(&index_path);
     ensure!(
         data.is_absolute() && index.is_absolute(),
         "mutation fixture paths must be absolute"
@@ -1764,20 +1864,10 @@ fn tokenizer_substitution_binding(manifest: &str, dir: &Path) -> Result<String> 
 /// Change every entry, including hidden text, so every consumed token tests
 /// membership. Changes confined to unread entries need not alter execution.
 fn decoder_substitution_manifests(manifest: &str, dir: &Path) -> Result<(String, String)> {
-    let parsed: toml::Value = toml::from_str(manifest)?;
-    let stage = parsed["pipeline"]["stage"]
-        .as_array()
-        .context("missing stages")?
-        .iter()
-        .find(|stage| stage["name"].as_str() == Some("check_c0"))
-        .context("missing the first check stage")?;
-    let external = &stage["inputs"]["decoder"]["external"];
-    let data = Path::new(external["path"].as_str().context("missing decoder path")?);
-    let index = Path::new(
-        external["index_path"]
-            .as_str()
-            .context("missing decoder index")?,
-    );
+    let bound = bound_value(manifest, "check_c0", "decoder")?;
+    let data = Path::new(&bound.path);
+    let index_path = bound.index_path.context("missing decoder index")?;
+    let index = Path::new(&index_path);
     ensure!(
         data.is_absolute() && index.is_absolute(),
         "mutation fixture paths must be absolute"
@@ -1856,7 +1946,7 @@ fn replay_semantic_rejection(
 ) -> Result<Value> {
     fs::create_dir_all(&dir)?;
     let manifest_path = dir.join("Raster.toml");
-    fs::write(&manifest_path, manifest)?;
+    write_pipeline(&manifest_path, manifest)?;
     let native = CheckpointedInferenceExecutor.run(CheckpointedInferenceConfig {
         base_dir: dir.clone(),
         manifest_path: manifest_path.clone(),
@@ -1866,11 +1956,7 @@ fn replay_semantic_rejection(
     })?;
     let raster_dir = dir.join("raster");
     fs::create_dir(&raster_dir)?;
-    let mut run = command(raster, root);
-    run.args(["raster", "pipeline", "run"])
-        .arg(&manifest_path)
-        .args(["--no-auth", "--run"])
-        .arg(&raster_dir);
+    let run = super::raster_pipeline_run(raster, root, &manifest_path, &raster_dir)?;
     logged(run, &dir.join("raster.log"))?;
     let order =
         procedure_definition::read_stage_order(&raster_dir)?.context("missing stage inventory")?;
@@ -1920,7 +2006,7 @@ mod tests {
         .unwrap();
         let challenges = base.join("over-window/challenges");
         let changed =
-            std::fs::read_to_string(challenges.join("other-decoder/Raster.toml")).unwrap();
+            super::super::run_pipeline_text(&challenges.join("other-decoder/Raster.toml")).unwrap();
         let (changed, changed_proof) = super::decoder_substitution_manifests(
             &changed,
             &base.join(format!("decoder-mutation-inputs-{}", std::process::id())),
@@ -1969,8 +2055,9 @@ mod tests {
             "claim-embedding-reset",
         ] {
             let name = format!("{case}-self-replay");
-            let manifest = fs::read_to_string(
-                base.join("over-window/challenges")
+            let manifest = super::super::run_pipeline_text(
+                &base
+                    .join("over-window/challenges")
                     .join(&name)
                     .join("Raster.toml"),
             )
@@ -2004,16 +2091,16 @@ mod tests {
             read_json(&base.join("model-artifacts/parity-gemma/manifest.json")).unwrap();
         let runs = base.join("over-window/target/iwebs/runs");
         let prepared = fs::read_dir(runs).unwrap().next().unwrap().unwrap().path();
-        let manifest = fs::read_to_string(prepared.join("Raster.toml")).unwrap();
+        let manifest = super::super::run_pipeline_text(&prepared.join("Raster.toml")).unwrap();
         let work = base.join(format!("sparse-tokenizer-native-{}", std::process::id()));
         let binding = tokenizer_substitution_binding(&manifest, &work.join("inputs")).unwrap();
         for (name, stage) in [("bind", "prompt_bind_p{j}"), ("check", "prompt_check_p{j}")] {
             let dir = work.join(name);
             fs::create_dir_all(&dir).unwrap();
             let path = dir.join("Raster.toml");
-            fs::write(
+            write_pipeline(
                 &path,
-                replace_binding(&manifest, stage, "tokenizer", &binding).unwrap(),
+                &replace_binding(&manifest, stage, "tokenizer", &binding).unwrap(),
             )
             .unwrap();
             let run = CheckpointedInferenceExecutor
@@ -2034,7 +2121,42 @@ mod tests {
         }
     }
 
-    const MANIFEST: &str = "[pipeline]\nname = \"iwebs\"\n\n[pipeline.input.layers]\nindex = \"l\"\npath = \"a/layer{l}.rastered\"\ncommitments = [\n  \"one\", # l0\n  \"two\", # l1\n]\n\n[[pipeline.stage]]\nname = \"first\"\ninputs.value = { from = \"source\" }\n\n[[pipeline.repeat]]\nname = \"more\"\n\n  [[pipeline.repeat.stage]]\nname = \"later_{j}\"\ninputs.value = { from = \"first\" }\ninputs.other = { from = \"first\" }\n";
+    const MANIFEST: &str = r#"[pipeline]
+name = "iwebs"
+
+[pipeline.input.layers]
+len = 2
+
+[pipeline.input.weights]
+
+[[pipeline.stage]]
+name = "first"
+project = "p"
+inputs.value = { from = "source" }
+inputs.weights = { input = "weights" }
+
+[[pipeline.repeat]]
+name = "more"
+index = "j"
+count = 2
+
+  [[pipeline.repeat.stage]]
+name = "later_{j}"
+project = "p"
+inputs.value = { from = "first" }
+inputs.other = { from = "first" }
+inputs.weights = { input = "weights" }
+
+[input.layers]
+values = [
+  { path = "a/layer0.rastered", commitment = "one" },
+  { path = "a/layer1.rastered", commitment = "two" },
+]
+
+[input.weights]
+path = "a/weights.rastered"
+commitment = "w"
+"#;
 
     #[test]
     fn a_binding_changes_in_the_named_stage_only() {
@@ -2043,26 +2165,61 @@ mod tests {
         assert_eq!(
             changed,
             MANIFEST.replace(
-                "name = \"later_{j}\"\ninputs.value = { from = \"first\" }",
-                "name = \"later_{j}\"\ninputs.value = { from = \"source\" }"
+                "name = \"later_{j}\"\nproject = \"p\"\ninputs.value = { from = \"first\" }",
+                "name = \"later_{j}\"\nproject = \"p\"\ninputs.value = { from = \"source\" }"
             )
         );
         assert!(replace_binding(MANIFEST, "absent", "value", "{}").is_err());
         assert!(replace_binding(MANIFEST, "first", "absent", "{}").is_err());
+
+        // A value stated inline is a run input of that stage alone.
+        let given = replace_binding(
+            MANIFEST,
+            "later_{j}",
+            "weights",
+            r#"{ external = { path = "b/weights.rastered", commitment = "x" } }"#,
+        )
+        .unwrap();
+        let parsed = PipelineManifest::parse(&given).unwrap();
+        assert_eq!(parsed.values["lie_0"][0].commitment, "x");
+        assert_eq!(parsed.values["weights"][0].commitment, "w");
+        assert_eq!(
+            bound_input(&given, "later_{j}", "weights").unwrap(),
+            "lie_0"
+        );
+        assert_eq!(bound_input(&given, "first", "weights").unwrap(), "weights");
+        assert_eq!(
+            bound_value(&given, "later_{j}", "weights").unwrap().path,
+            "b/weights.rastered"
+        );
     }
 
     #[test]
     fn a_table_and_a_binding_come_from_the_other_manifest() {
         let other = MANIFEST
             .replace("a/layer", "b/layer")
-            .replace("{ from = \"source\" }", "{ from = \"elsewhere\" }");
+            .replace("commitment = \"w\"", "commitment = \"v\"");
         let table = take_table(MANIFEST, &other, "[pipeline.input.layers]").unwrap();
-        assert_eq!(table, MANIFEST.replace("a/layer", "b/layer"));
-        let binding = take_binding(MANIFEST, &other, "first", "value").unwrap();
+        let parsed = PipelineManifest::parse(&table).unwrap();
+        assert_eq!(parsed.values["layers"][1].path, "b/layer1.rastered");
+        assert_eq!(parsed.values["weights"][0].commitment, "w");
+
+        // One stage is given the other run's value, and no other stage is.
+        let binding = take_binding(MANIFEST, &other, "first", "weights").unwrap();
+        let parsed = PipelineManifest::parse(&binding).unwrap();
         assert_eq!(
-            binding,
-            MANIFEST.replace("{ from = \"source\" }", "{ from = \"elsewhere\" }")
+            bound_value(&binding, "first", "weights")
+                .unwrap()
+                .commitment,
+            "v"
         );
+        assert_eq!(
+            bound_value(&binding, "later_{j}", "weights")
+                .unwrap()
+                .commitment,
+            "w"
+        );
+        assert_eq!(parsed.values["weights"][0].commitment, "w");
     }
 
     #[test]
