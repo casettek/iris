@@ -144,6 +144,13 @@ pub(crate) struct ChallengeBuildArgs {
     )]
     native_output_ids: Option<Vec<u32>>,
 
+    /// With `--submission`: when Raster's checks find the claim's stages
+    /// wired otherwise than the pipeline wires them, prove it with Raster's
+    /// check program and wrap the proof for a contract. Needs a prover and
+    /// Docker.
+    #[arg(long = "prove-wiring", requires = "submission")]
+    prove_wiring: bool,
+
     /// Run each native stage in a child process of its own, as the previous runner did.
     #[arg(long = "native-stage-subprocess", hide = true)]
     native_stage_subprocess: bool,
@@ -245,6 +252,7 @@ impl ChallengeBuildArgs {
             self.specification,
         )?;
         options.native_output_ids = self.native_output_ids;
+        options.prove_wiring = self.prove_wiring;
         Ok(options)
     }
 }

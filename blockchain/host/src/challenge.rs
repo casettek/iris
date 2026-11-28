@@ -57,6 +57,9 @@ pub struct ChallengeBuildOptions {
     /// stages are run on the ids the claim posted, and the checks say whether
     /// they are the greedy output.
     pub native_output_ids: Option<Vec<u32>>,
+    /// For a posted claim whose wiring Raster's checks fault: prove the
+    /// fault and wrap the proof for a contract.
+    pub prove_wiring: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +104,7 @@ pub fn build_challenge(options: ChallengeBuildOptions) -> Result<ChallengeBuildR
             &manifest_path,
             submission_path,
             &claimed_input,
+            options.prove_wiring,
         )?),
         _ => None,
     };
@@ -316,6 +320,7 @@ fn arrange_posted_claim(
     run_manifest_path: &Path,
     submission_path: &Path,
     claimed: &ClaimedInput,
+    prove_wiring: bool,
 ) -> Result<PostedClaim> {
     let claim_dir = submission_path
         .parent()
@@ -327,6 +332,7 @@ fn arrange_posted_claim(
         claim_dir.display(),
         claimed.hashes_path.display()
     );
+    judge_wiring(run_manifest_path, &list, claim_dir, prove_wiring)?;
     let arranged = crate::arrangement::arrange(run_manifest_path, &list, claim_dir)?;
     for found in &arranged.rearranged {
         println!(
@@ -346,6 +352,75 @@ fn arrange_posted_claim(
         list,
         manifest_path,
     })
+}
+
+/// The file a wrapped wiring proof is written to, beside the run's manifest,
+/// and the file that says what it proves.
+pub const WIRING_PROOF: &str = "wiring_proof.bin";
+pub const WIRING_PROOF_JSON: &str = "wiring_proof.json";
+
+/// Hold a posted claim's checkpoints to the pipeline's structure with
+/// Raster's checks, and say what they find. With `prove`, a fault is proven
+/// with Raster's check program and the wrapped proof is written beside the
+/// run's manifest.
+fn judge_wiring(
+    run_manifest_path: &Path,
+    list: &CheckpointList,
+    claim_dir: &Path,
+    prove: bool,
+) -> Result<()> {
+    use crate::wiring::{Found, Wiring};
+
+    let wiring = Wiring::read(run_manifest_path, list, claim_dir)?;
+    let Some(found) = wiring.first()? else {
+        println!("wiring: no fault");
+        return Ok(());
+    };
+    match found.checkpoint() {
+        Some(checkpoint) => println!(
+            "wiring fault at checkpoint {checkpoint} (`{}`): {found}",
+            list.checkpoints[checkpoint as usize].stage
+        ),
+        None => println!("wiring fault: {found}"),
+    }
+    let Found::Fault { scope, .. } = found else {
+        // A list nobody can read has no proof: a contract voids the claim by
+        // its own rule.
+        return Ok(());
+    };
+    if !prove {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let proven = wiring.prove(scope)?;
+    let duration = started.elapsed();
+    let dir = run_manifest_path
+        .parent()
+        .context("the run's manifest has no parent directory")?;
+    let proof = postcard::to_allocvec(&proven.receipt).context("failed to encode the proof")?;
+    let proof_path = dir.join(WIRING_PROOF);
+    fs::write(&proof_path, &proof)
+        .with_context(|| format!("failed to write {}", proof_path.display()))?;
+    procedure_definition::write_json(
+        &dir.join(WIRING_PROOF_JSON),
+        &serde_json::json!({
+            "version": 1,
+            "fault": proven.journal.fault.to_string(),
+            "claim_digest": hex::encode(proven.journal.claim_digest),
+            "structure_digest": hex::encode(proven.journal.structure_digest),
+            "check_image_id": hex::encode(raster_prover::pipeline_check::pipeline_check_guest_image_id()),
+            "journal": hex::encode(&proven.receipt.journal.bytes),
+            "proof_bytes": proof.len(),
+            "proof_seal_bytes": proven.receipt.seal_size(),
+            "duration_ms": duration.as_secs_f64() * 1000.0,
+        }),
+    )?;
+    println!(
+        "wiring proof: {} ({:.1}s)",
+        proof_path.display(),
+        duration.as_secs_f64()
+    );
+    Ok(())
 }
 
 fn file_sha256_hex(path: &Path) -> Result<String> {
@@ -976,6 +1051,7 @@ impl ChallengeBuildOptions {
             native_stage_backend,
             input,
             native_output_ids: None,
+            prove_wiring: false,
         })
     }
 }
@@ -1317,6 +1393,7 @@ mod tests {
                 checkpoint_hashes_path: base.join("checkpoints.txt"),
             },
             native_output_ids: None,
+            prove_wiring: false,
         };
         // The claimer's model files are not needed to challenge the claim.
         fs::remove_dir_all(base.join("models/claimers-model")).unwrap();
@@ -1381,6 +1458,7 @@ mod tests {
                 checkpoint_hashes_path: base.join("checkpoints.txt"),
             },
             native_output_ids: None,
+            prove_wiring: false,
         };
         let claimed = ClaimedInput {
             hashes_path: base.join("checkpoints.txt"),

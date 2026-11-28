@@ -124,6 +124,17 @@ same inputs. From there the flow and the outputs are the ones above. It
 stops when a checkpoint names a value nobody holds or another program than
 the pipeline's, which is a claim for `iwebs claim audit`.
 
+Before any stage runs, it holds the claim's checkpoints to the pipeline's
+structure with Raster's own checks, and prints what they find: `wiring: no
+fault`, or `wiring fault at checkpoint 61 (range_p1_l2): stage 61 did not load
+layer from where the structure says`. Raster pins the one value each stage is
+given, so these checks find a value in another place with nothing run. With
+`--prove-wiring` the fault is proven with Raster's check program and wrapped
+as one Groth16 proof, written as `wiring_proof.bin` beside the run's manifest
+with `wiring_proof.json`, which says what it proves. That needs a prover and
+Docker. No contract takes this proof yet:
+[the proposal](../proposals/raster-claim-adapters.md) says what would.
+
 See [Fault proving](fault-prove.md) for `test corrupt-challenge` and `fault prove`.
 
 A stage whose trace is 128 steps or fewer cannot be replayed at this window, so a

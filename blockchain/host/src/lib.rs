@@ -15,6 +15,7 @@ pub mod posted;
 pub mod posting;
 pub mod raster_json;
 pub mod stage_challenge;
+pub mod wiring;
 pub use procedure_prepare::run_inputs;
 #[cfg(test)]
 mod test_support;

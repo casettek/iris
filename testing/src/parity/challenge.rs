@@ -302,7 +302,7 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
                 .with_context(|| format!("`{out}`: reading the lying claim back from the layer"))?;
             let audit =
                 blockchain_host::audit::audit_claim(blockchain_host::audit::AuditClaimOptions {
-                    submission_path: fetched.submission_path,
+                    submission_path: fetched.submission_path.clone(),
                     specification_path: specification.to_path_buf(),
                     pins_path: None,
                 })?;
@@ -316,6 +316,25 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
                 found.fault,
                 found.checkpoint,
                 lie.checkpoint_index
+            );
+            // Raster's checks find the same checkpoint, from the pipeline's
+            // structure alone. The challenger's build reports them before it
+            // refuses to run a claim that an audit voids.
+            let challenge_dir = scenario.dir.join(format!("{out}-challenge"));
+            fs::create_dir_all(&challenge_dir)?;
+            let log = challenge_dir.join("challenge.log");
+            let mut run = command(scenario.exe, scenario.root);
+            run.current_dir(&challenge_dir)
+                .args(["challenge", "build", "--specification"])
+                .arg(&specification)
+                .arg("--submission")
+                .arg(&fetched.submission_path);
+            let _ = logged(run, &log);
+            ensure!(
+                fs::read_to_string(&log)?.contains(&wiring_fault_at(lie.checkpoint_index)),
+                "`{out}`: Raster's checks did not find the lie at checkpoint {}: see {}",
+                lie.checkpoint_index,
+                log.display()
             );
         }
     }
@@ -646,6 +665,12 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
     }
 
     Ok(json!(replays))
+}
+
+/// The start of the line `challenge build` prints when Raster's checks find
+/// a checkpoint wired otherwise than the pipeline wires it.
+fn wiring_fault_at(checkpoint: usize) -> String {
+    format!("wiring fault at checkpoint {checkpoint} (")
 }
 
 fn has_line(log: &str, wanted: &str) -> bool {
@@ -1297,6 +1322,23 @@ fn posted_lies(
             .arg(&fetched.submission_path);
         let built = logged(run, &log);
         let text = fs::read_to_string(&log)?;
+        // Raster's checks hold each stage to the one value the pipeline gives
+        // it, so they find a value in another place with nothing run. The
+        // forged verdict is wired as the pipeline is: only a replay shows it.
+        if forged {
+            ensure!(
+                has_line(&text, "wiring: no fault"),
+                "`{name}`: Raster's checks fault the wiring of a claim that is wired as the \
+                 pipeline is"
+            );
+        } else {
+            ensure!(
+                text.contains(&wiring_fault_at(lie.checkpoint_index)),
+                "`{name}`: Raster's checks did not find the value in another place at \
+                 checkpoint {}",
+                lie.checkpoint_index
+            );
+        }
         ensure!(
             has_line(&text, &format!("stage to replay: {stage}")),
             "`{name}`: the challenger did not go to replay `{stage}`"

@@ -5,7 +5,11 @@ edition = "2021"
 description = "What a claimer, a challenger and a defender do on the host, for a claim settled on blockchains"
 
 [features]
-cuda = ["risc0-zkvm/cuda", "raster-backend-risc0/cuda"]
+# The provers on the GPU, as Raster turns them on: without risc0-zkvm's own
+# `cuda`, which also replaces the Docker Groth16 wrapper with a native one.
+# Raster keeps the wrap on Docker, and a proof wrapped here has to be made the
+# way Raster's are.
+cuda = ["raster-backend-risc0/cuda"]
 gpu-kernels = ["inference-generation/gpu-kernels", "procedure-pipeline/gpu-kernels"]
 
 [dependencies]

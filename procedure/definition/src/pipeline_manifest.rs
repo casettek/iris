@@ -431,16 +431,20 @@ impl PipelineManifest {
         })
     }
 
-    /// The digest of the structure, with each project's program read from
-    /// its `Raster.lock`. `base_dir` is the manifest's directory: a project's
-    /// path is relative to it.
-    pub fn structure_digest(&self, base_dir: &Path) -> Result<[u8; 32]> {
-        let structure = self.structure(&|project| {
+    /// The structure, with each project's program read from its
+    /// `Raster.lock`. `base_dir` is the manifest's directory: a project's path
+    /// is relative to it.
+    pub fn locked_structure(&self, base_dir: &Path) -> Result<PipelineStructure> {
+        self.structure(&|project| {
             let commitment = locked_program_commitment(&base_dir.join(project))?;
             common_identity::context::parse_id(&commitment)
                 .with_context(|| format!("{project} locks no 32-byte program commitment"))
-        })?;
-        Ok(structure.digest())
+        })
+    }
+
+    /// The digest of [`Self::locked_structure`].
+    pub fn structure_digest(&self, base_dir: &Path) -> Result<[u8; 32]> {
+        Ok(self.locked_structure(base_dir)?.digest())
     }
 
     /// The stages the manifest runs on inputs of these lengths, in order.
