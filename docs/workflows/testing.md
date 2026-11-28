@@ -40,6 +40,7 @@ without it a tier rebuilds that binary for the CPU. Variables such as
 
 | Tier | Check | A pass means | Promise |
 | --- | --- | --- | --- |
+| fast | Raster revision | The Raster checkout beside this repository is the commit `RASTER_REVISION` names, with no changed file. See [the Raster checkout](../protocol/development.md#the-raster-checkout). | none |
 | fast | Formatting | Every host file is as `just fmt` leaves it. See [Formatting](#formatting). | none |
 | fast | Unit tests | The pieces behave: fixed-point arithmetic against independent vectors, the tokenizer against independent references, weight loading that refuses corrupted or forged data, worker and cache reuse. | 1 |
 | fast | Stage schema check (one of the unit tests) | No tile reads a value its program does not pin. See [Raster stage checks](../protocol/development.md#raster-stage-checks). | 2 |

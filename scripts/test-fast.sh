@@ -5,6 +5,9 @@
 source "$(dirname "${BASH_SOURCE[0]}")/test-env.sh"
 
 echo "== fast tier"
+# First: on another Raster commit the checks below fail for no reason of their own.
+step raster-revision "the Raster checkout is the commit RASTER_REVISION names" \
+    bash "$repo_root/scripts/check-raster.sh"
 step fmt-check "host code is formatted" bash "$repo_root/scripts/fmt.sh" --check
 # Includes the schema check: no tile reads a value its program does not pin.
 step unit-tests "unit tests and stage schema check" \

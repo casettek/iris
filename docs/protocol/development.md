@@ -39,6 +39,12 @@ just test-release   # full, the ignored tests (guests, a fault proof), the real-
 [Testing](../workflows/testing.md) says what a pass of each check means, what
 none of them covers, and how to update the real-model reference.
 
+## The Raster Checkout
+
+Every crate here that uses Raster takes it by path from the checkout beside this repository (`../raster`). `RASTER_REVISION`, at the root, names the commit of Raster this repository is built on, and `scripts/check-raster.sh` says whether the checkout is that commit with no changed file. The fast tier runs it first.
+
+To follow Raster to another commit, change `RASTER_REVISION` in the same commit as what the change needs here: a re-lock, and the proof programs' new ids if they moved. `cargo raster` is installed from that checkout (`scripts/build-linux-cuda.sh`), and the check does not read which commit the installed command was built from, so install it again after moving the checkout.
+
 ## Raster Stage Checks
 
 Any change to a Raster tile, sequence, stage input type, fixture, or `Raster.toml` needs the Raster check ladder appropriate to that change. At minimum, keep no-std posture intact:
