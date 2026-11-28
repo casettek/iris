@@ -69,11 +69,11 @@ structure commitment and what was not:
 
 - [Following Raster's pipeline structure commitment](proposals/raster-pipeline-structure.md)
 
-One proposal is open:
+One proposal is taken and not built yet:
 
 - [Raster's claim on the blockchains, read by adapters in IWEBS](proposals/raster-claim-adapters.md):
-  a claim on chain as Raster's own claim, a wiring fault as Raster's proof, and IWEBS's own
-  wiring rules gone, with no change to Raster.
+  Raster judges how a claim's stages are wired, by its proof, and IWEBS judges only that a
+  claim's data is posted and readable. No change to Raster.
 
 Everything else that was a proposal is built, and is described by the pages
 above. The repository's history has the proposals themselves.
