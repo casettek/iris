@@ -68,7 +68,8 @@ decided. The last is what Raster would have to change.
 - **Raster's claim is not the claim.** Raster commits to a pipeline run with a
   header over Merkle trees, of a pinned structure, and proves a stage's place
   in that structure in a guest. No contract here reads that header or checks
-  those proofs: Raster has no encoding of them a contract can read. So a claim
+  those proofs: reading them is IWEBS's to write, and
+  [a proposal](../proposals/raster-claim-adapters.md) says how. So a claim
   is still IWEBS's checkpoint list, a stage's place is still checked by the
   contract's own rules, and the stage challenge and its defence rule are
   IWEBS's copy of the ones Raster had before

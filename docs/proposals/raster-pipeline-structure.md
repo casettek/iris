@@ -137,8 +137,11 @@ with no reader.
 
 ## Step 3: Raster's claim is the claim (not planned)
 
-It needs [what Raster would have to add](#what-raster-would-have-to-add), and Raster stays as
-it is.
+It was left because it needs [what Raster would have to add](#what-raster-would-have-to-add),
+and Raster stays as it is. Since then it is settled that what a contract needs of Raster is
+IWEBS's to write, so this step no longer waits on Raster:
+[Raster's claim on the blockchains, read by adapters in IWEBS](raster-claim-adapters.md)
+proposes it. What follows is the step as it was first written.
 
 - A procedure would register the structure digest and the roots of the model's inputs and the
   constants. The per-program input rules would leave the registry.
