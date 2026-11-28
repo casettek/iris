@@ -10,8 +10,8 @@ where it now pins rules IWEBS derives from a template.**
 
 Raster's `main` (`4e5f88a`) has two changes IWEBS does not build with:
 
-- **risc0 3.1.0.** Every stage program has a new id, and RISC Zero's verifier contract is
-  another one.
+- **risc0 3.1.0.** Raster's two proof programs have new ids, and RISC Zero's verifier
+  contract is another one. No stage program's id changes.
 - **The pipeline structure commitment.** Raster's own account is
   `raster/docs/proposals/pipeline-structure-commitment.md`, and what the code does is in
   `raster/docs/specs/core/4-verify/06-pipeline-claims-challenges-and-defences.md`.
@@ -53,17 +53,19 @@ What Raster's second change is, in short:
 
 ## Step 0: risc0 3.1.0
 
-Raster at `5a29e48`, the commit before the pipeline change.
+Raster at `5a29e48`, the commit before the pipeline change. Built: every tier passes on it.
 
-- Every stage is re-locked and the three models are imported again. The manifest version stays
-  21: nothing in an import's format changes, only the program ids in it.
+- Every stage is re-locked. Each lock's risc0 version and source fingerprint change and
+  nothing else does: no program id and no tile id. So the imports, the manifest version (21),
+  the contract pins and every procedure id stay as they are.
+- Raster's transition and authorization programs do have new ids.
 - `blockchain/contracts/lib/risc0-ethereum` goes from v3.0.1 to v3.1.0. Three files differ:
   `ControlID.sol`, `Groth16Verifier.sol` and `RiscZeroGroth16Verifier.sol`.
 - `blockchain/contracts/test/fault_proof.json` is made again. The new verifier refuses a proof
   of the release before. Making one needs RISC Zero's new Groth16 prover image
   (`risczero/risc0-groth16-prover:v2026-10-20.1`).
 - The contracts are deployed again, since the claims contract is deployed with the ids of
-  Raster's proof programs.
+  those two proof programs.
 
 ## Step 1: the manifest, the lock and the inputs file
 

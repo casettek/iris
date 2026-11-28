@@ -18,7 +18,7 @@ regressions, native executor tests, and the pipeline parity test.
 The RISC Zero package versions remain pinned in `Cargo.lock`. Local patches fix
 an MSVC guest allocator reference (`risc0-zkvm-platform 2.2.3`), Windows paths in
 generated Rust source (`risc0-circuit-keccak 4.0.6`), and unconditional Unix actor
-transport imports (`risc0-zkvm 3.0.6`). See each crate's `PATCH.md` in the sibling
+transport imports (`risc0-zkvm 3.1.0`). See each crate's `PATCH.md` in the sibling
 Raster checkout's `vendor` directory. The `actor` prover remains Unix-only;
 Windows requests for it fail explicitly. The local prover is retained.
 

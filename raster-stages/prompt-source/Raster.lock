@@ -64,9 +64,9 @@
     }
   },
   "toolchain": {
-    "risc0": "risc0-zkvm-3.0.6",
+    "risc0": "risc0-zkvm-3.1.0",
     "build_mode": "local",
     "rustc": "rustc 1.97.0-dev (e638c6cfe 2026-07-15)"
   },
-  "guest_inputs": "7477f95f78dc21be27026152c3ab820fdff6ed1f9b7f24986809586051145cde"
+  "guest_inputs": "507ae58850c7cd8136c377cf4278e81585bb1d2765bd3e297623bcc8ffcfc3f0"
 }

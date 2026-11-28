@@ -4,7 +4,7 @@ Sources IWEBS's contracts import, copied unchanged. Nothing here is IWEBS's.
 
 | Directory | From | Release | Licence |
 | --- | --- | --- | --- |
-| `risc0-ethereum/src` | https://github.com/risc0/risc0-ethereum, `contracts/src` | v3.0.1 | Apache-2.0 (`risc0-ethereum/LICENSE`) |
+| `risc0-ethereum/src` | https://github.com/risc0/risc0-ethereum, `contracts/src` | v3.1.0 | Apache-2.0 (`risc0-ethereum/LICENSE`) |
 | `openzeppelin/contracts` | https://github.com/OpenZeppelin/openzeppelin-contracts, `contracts` | v5.1.0 | MIT (`openzeppelin/LICENSE`) |
 
 From `risc0-ethereum`: the Groth16 verifier (`groth16/RiscZeroGroth16Verifier.sol`,

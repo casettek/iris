@@ -331,7 +331,7 @@ own encoding, so a change of Raster's journal is caught before a contract
 reads one wrongly.
 
 **The verifier.** `RasterVerifier` is RISC Zero's `RiscZeroGroth16Verifier`,
-unchanged, from `risc0-ethereum` v3.0.1 (`blockchain/contracts/lib`, with the one
+unchanged, from `risc0-ethereum` v3.1.0 (`blockchain/contracts/lib`, with the one
 OpenZeppelin file it imports). That release takes proofs of the RISC Zero
 circuits Raster is built with. A deployment also pins the ids of Raster's two
 proof programs, which `iwebs evm proof-programs` prints, so it takes fault
