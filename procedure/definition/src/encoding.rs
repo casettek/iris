@@ -1,15 +1,14 @@
-//! The byte encodings of what a contract hashes itself: a checkpoint, the
-//! checkpoint list and a procedure.
+//! The byte encoding of what a contract hashes itself, such as a procedure.
 //!
-//! A contract cannot hash JSON it has to build, nor open one line of a list of
-//! hex lines without the whole list. So these follow the scheme the stages'
-//! own digests use (`Statement::digest`, `source_id`): a tag ending in a zero
-//! byte, then fields in order, numbers little-endian, text and lists prefixed
-//! by a 32-bit count, hashes as their 32 bytes. Everything is SHA-256, which
-//! an EVM has as a precompile and the proof programs have accelerated.
+//! A contract cannot hash JSON it has to build. So this follows the scheme the
+//! stages' own digests use (`Statement::digest`, `source_id`): a tag ending in
+//! a zero byte, then fields in order, numbers little-endian, text and lists
+//! prefixed by a 32-bit count, hashes as their 32 bytes. Everything is
+//! SHA-256, which an EVM has as a precompile and the proof programs have
+//! accelerated.
 //!
-//! The checkpoint list is a Merkle tree of fixed depth, so that one
-//! checkpoint is opened at its position with [`TREE_DEPTH`] hashes.
+//! A checkpoint and the tree over a claim's checkpoints are Raster's: see
+//! [`crate::checkpoint`].
 
 use sha2::{Digest, Sha256};
 
@@ -96,101 +95,6 @@ pub fn parse_hash(hex_digits: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-/// The depth of the checkpoint tree: room for about a million checkpoints.
-pub const TREE_DEPTH: usize = 20;
-
-fn leaf(value: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update([0]);
-    hasher.update(value);
-    hasher.finalize().into()
-}
-
-fn node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update([1]);
-    hasher.update(left);
-    hasher.update(right);
-    hasher.finalize().into()
-}
-
-/// The root of the empty subtree at each height: 32 zero bytes at the
-/// leaves, which no leaf hashes to.
-fn empty_roots() -> [[u8; 32]; TREE_DEPTH + 1] {
-    let mut roots = [[0; 32]; TREE_DEPTH + 1];
-    for height in 0..TREE_DEPTH {
-        roots[height + 1] = node(&roots[height], &roots[height]);
-    }
-    roots
-}
-
-/// Every level of the tree over these values, leaves first, each padded on
-/// the right with the empty subtree of its height.
-fn levels(values: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
-    let empty = empty_roots();
-    let mut levels = vec![values.iter().map(leaf).collect::<Vec<_>>()];
-    for height in 0..TREE_DEPTH {
-        let below = &levels[height];
-        let above = below
-            .chunks(2)
-            .map(|pair| node(&pair[0], pair.get(1).unwrap_or(&empty[height])))
-            .collect();
-        levels.push(above);
-    }
-    levels
-}
-
-/// The root of the tree over these values, in order. `None` when there are
-/// more than the tree holds.
-pub fn tree_root(values: &[[u8; 32]]) -> Option<[u8; 32]> {
-    if values.len() > 1 << TREE_DEPTH {
-        return None;
-    }
-    Some(
-        levels(values)[TREE_DEPTH]
-            .first()
-            .copied()
-            .unwrap_or(empty_roots()[TREE_DEPTH]),
-    )
-}
-
-/// The [`TREE_DEPTH`] siblings from the value at `index` up to the root.
-pub fn tree_path(values: &[[u8; 32]], index: usize) -> Option<Vec<[u8; 32]>> {
-    if index >= values.len() || values.len() > 1 << TREE_DEPTH {
-        return None;
-    }
-    let empty = empty_roots();
-    let levels = levels(values);
-    Some(
-        (0..TREE_DEPTH)
-            .map(|height| {
-                let sibling = (index >> height) ^ 1;
-                levels[height]
-                    .get(sibling)
-                    .copied()
-                    .unwrap_or(empty[height])
-            })
-            .collect(),
-    )
-}
-
-/// The root a value at `index` and its path give. This is all a contract
-/// computes to open one position.
-pub fn root_from_path(value: &[u8; 32], index: u32, path: &[[u8; 32]]) -> Option<[u8; 32]> {
-    if path.len() != TREE_DEPTH || u64::from(index) >= 1 << TREE_DEPTH {
-        return None;
-    }
-    let mut hash = leaf(value);
-    for (height, sibling) in path.iter().enumerate() {
-        hash = if (index >> height) & 1 == 0 {
-            node(&hash, sibling)
-        } else {
-            node(sibling, &hash)
-        };
-    }
-    Some(hash)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,26 +119,5 @@ mod tests {
             assert_ne!(*other, of(&hash));
             assert!(others[..at].iter().all(|earlier| earlier != other));
         }
-    }
-
-    #[test]
-    fn a_position_opens_with_its_path_and_no_other() {
-        let values: Vec<[u8; 32]> = (0u8..5).map(|byte| [byte + 1; 32]).collect();
-        let root = tree_root(&values).unwrap();
-        for (index, value) in values.iter().enumerate() {
-            let path = tree_path(&values, index).unwrap();
-            assert_eq!(path.len(), TREE_DEPTH);
-            assert_eq!(root_from_path(value, index as u32, &path), Some(root));
-            // The same value at another position, or another value here.
-            assert_ne!(root_from_path(value, index as u32 + 1, &path), Some(root));
-            assert_ne!(root_from_path(&[0xee; 32], index as u32, &path), Some(root));
-        }
-        // One more value, or one fewer, is another tree; none is the empty one.
-        assert_ne!(tree_root(&values[..4]), Some(root));
-        assert_eq!(tree_root(&[]), Some(empty_roots()[TREE_DEPTH]));
-        assert_eq!(tree_path(&values, 5), None);
-        // An empty position does not open as a value of zeros.
-        let path = tree_path(&values, 4).unwrap();
-        assert_ne!(root_from_path(&[0; 32], 5, &path), Some(root));
     }
 }

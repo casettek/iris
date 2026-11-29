@@ -308,8 +308,8 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
                 audit.faults[0].checkpoint
             );
             // Raster's checks find the checkpoint, from the pipeline's
-            // structure alone. The challenger's build reports them before it
-            // refuses to run a claim that is wired wrongly.
+            // structure alone. The challenger's build reports it and ends
+            // there, with no stage run.
             let challenge_dir = scenario.dir.join(format!("{out}-challenge"));
             fs::create_dir_all(&challenge_dir)?;
             let log = challenge_dir.join("challenge.log");
@@ -319,11 +319,17 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
                 .arg(&specification)
                 .arg("--submission")
                 .arg(&fetched.submission_path);
-            let _ = logged(run, &log);
+            logged(run, &log).with_context(|| format!("`{out}`: challenge of the posted claim"))?;
+            let text = fs::read_to_string(&log)?;
             ensure!(
-                fs::read_to_string(&log)?.contains(&wiring_fault_at(lie.checkpoint_index)),
+                text.contains(&wiring_fault_at(lie.checkpoint_index)),
                 "`{out}`: Raster's checks did not find the lie at checkpoint {}: see {}",
                 lie.checkpoint_index,
+                log.display()
+            );
+            ensure!(
+                has_line(&text, NO_STAGE_RUN) && !text.contains("stage to replay"),
+                "`{out}`: the challenger ran a claim Raster's checks found wired wrongly: see {}",
                 log.display()
             );
         }
@@ -659,6 +665,9 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
 
 /// The start of the line `challenge build` prints when Raster's checks find
 /// a checkpoint wired otherwise than the pipeline wires it.
+/// What `challenge build` ends on for a claim that is wired wrongly.
+const NO_STAGE_RUN: &str = "no stage is run: the claim is void as it is wired";
+
 fn wiring_fault_at(checkpoint: usize) -> String {
     format!("wiring fault at checkpoint {checkpoint} (")
 }
@@ -1141,27 +1150,23 @@ fn contract_challenge(
     Ok(outcome)
 }
 
-/// The lying claims that no comparison voids and that a challenger's run of
-/// the pipeline as the template arranges it would not dispute: each is settled
-/// by a replay of one stage on the inputs the claim's own checkpoint names.
+/// The lying claims a contract takes and no rule it judges itself voids.
 ///
 /// Four give a stage a value the claim is allowed to name, in a place the
 /// pipeline does not give it: another layer's weights, another range's marks,
 /// another stage's output, and the empty value where an earlier stage's
 /// output belongs. Each states the output of a run that was given the right
 /// value. A contract takes the claim and an audit finds nothing, since every
-/// input is one a challenger holds. The challenger runs every stage on what
-/// its checkpoint names, differs at the stage that lies, and replays that
-/// stage on those inputs: Raster admits the challenge as one about the
-/// liar's checkpoint, and so does a contract.
+/// input is one a challenger holds. Raster's checks find the stage that
+/// lies, and the challenger's build ends there with no stage run: their
+/// proof voids the claim.
 ///
 /// The fifth is the lie of a claimer whose claimed output is not the
 /// model's: its last check states a valid record, and the result stage is
-/// run on that. It arrives with a valid record. The challenger differs at
-/// the check. The check of the pinned model is under the replay window, so
-/// the scenario checks only that the challenger goes to replay it. The same holds
-/// of the layer stage given another layer's weights on the small model of a
-/// family with no auxiliary stages.
+/// run on that. It arrives with a valid record and is wired as the pipeline
+/// is. The challenger differs at the check. The check of the pinned model is
+/// under the replay window, so the scenario checks only that the challenger
+/// goes to replay it.
 fn posted_lies(
     scenario: &Scenario,
     specification: &Path,
@@ -1318,46 +1323,48 @@ fn posted_lies(
             .arg(&fetched.submission_path);
         let built = logged(run, &log);
         let text = fs::read_to_string(&log)?;
+        let mut outcome = json!({
+            "case": name,
+            "stage": stage,
+            "contract_takes_the_lying_claim": true,
+            "audit_faults": 0,
+            "wiring_fault": !forged,
+            "replayed": false,
+        });
         // Raster's checks hold each stage to the one value the pipeline gives
-        // it, so they find a value in another place with nothing run. The
-        // forged verdict is wired as the pipeline is: only a replay shows it.
-        if forged {
-            ensure!(
-                has_line(&text, "wiring: no fault"),
-                "`{name}`: Raster's checks fault the wiring of a claim that is wired as the \
-                 pipeline is"
-            );
-        } else {
+        // it, so they find a value in another place, and the build ends
+        // there with nothing run: their proof voids the claim. The forged
+        // verdict is wired as the pipeline is: only a replay shows it.
+        if !forged {
+            built.with_context(|| format!("`{name}`: challenge of the posted claim"))?;
             ensure!(
                 text.contains(&wiring_fault_at(lie.checkpoint_index)),
                 "`{name}`: Raster's checks did not find the value in another place at \
                  checkpoint {}",
                 lie.checkpoint_index
             );
+            ensure!(
+                has_line(&text, NO_STAGE_RUN) && !text.contains("stage to replay"),
+                "`{name}`: the challenger ran a claim Raster's checks found wired wrongly"
+            );
+            outcomes.push(outcome);
+            continue;
         }
+        ensure!(
+            has_line(&text, "wiring: no fault"),
+            "`{name}`: Raster's checks fault the wiring of a claim that is wired as the \
+             pipeline is"
+        );
         ensure!(
             has_line(&text, &format!("stage to replay: {stage}")),
             "`{name}`: the challenger did not go to replay `{stage}`"
         );
-        let mut outcome = json!({
-            "case": name,
-            "stage": stage,
-            "contract_takes_the_lying_claim": true,
-            "audit_faults": 0,
-            "replayed": false,
-        });
-        // Two stages are under the replay window on the pinned models, so
-        // their replay does not commit: the last check, and the layer stage
-        // of a family with no auxiliary stages when it is given another
-        // layer's weights. That stage states the fault and passes no rows
-        // on, and what is left of it on a model this small is a few dozen
-        // steps. On a real model of that family the same stage is long
-        // enough, and the blockchain tier replays it there.
-        let short_here = !long_enough_to_challenge(stage)
-            || (name == "arranged-pinned" && !scenario.model.family()?.has_auxiliary_stages());
+        // The last check is under the replay window on the pinned models, so
+        // its replay does not commit.
         if let Err(error) = built {
             ensure!(
-                short_here && text.contains("trace length outside commitment limits"),
+                !long_enough_to_challenge(stage)
+                    && text.contains("trace length outside commitment limits"),
                 "`{name}`: challenge of the posted claim: {error:#}"
             );
             outcomes.push(outcome);

@@ -158,6 +158,23 @@ pub(crate) struct ChallengeBuildArgs {
 
 pub(crate) fn print_challenge_result(result: &ChallengeBuildResult) {
     match &result.outcome {
+        // What was found, and the proof, are printed as they are made.
+        ChallengeBuildOutcome::WiringFault {
+            provable,
+            proof_path,
+            ..
+        } => {
+            println!("no stage is run: the claim is void as it is wired");
+            match (provable, proof_path) {
+                (true, Some(_)) => println!(
+                    "the proof voids it: `iwebs claim audit --wiring-proof` holds it to the claim"
+                ),
+                (true, None) => println!("`--prove-wiring` makes the proof that voids it"),
+                (false, _) => println!(
+                    "a contract voids it by its own rule: `iwebs claim audit` finds the fault"
+                ),
+            }
+        }
         ChallengeBuildOutcome::NoDivergence {
             claimed_reference_path,
             recomputed_list_path,

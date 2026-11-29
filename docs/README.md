@@ -69,7 +69,8 @@ structure commitment and what was not:
 
 - [Following Raster's pipeline structure commitment](proposals/raster-pipeline-structure.md)
 
-One proposal is built but for its last step:
+One note is kept because it says how Raster's rules for a pipeline's wiring are used on
+the blockchains, and what of Raster's is not:
 
 - [Raster's claim on the blockchains, read by adapters in IWEBS](proposals/raster-claim-adapters.md):
   Raster judges how a claim's stages are wired, by its proof, and a contract makes Raster's

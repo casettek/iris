@@ -129,9 +129,10 @@ pub(crate) struct CorruptClaimArgs {
     #[arg(long)]
     claimer: Option<String>,
 
-    /// What the lying claim says falsely of the checkpoint. An output, an
-    /// arrangement or a verdict is a lie a replay shows. A program or an
-    /// input is one a challenger points at (`iwebs claim audit`).
+    /// What the lying claim says falsely of the checkpoint. An output or a
+    /// verdict is a lie a replay shows. A program, an input or an
+    /// arrangement is a lie about the wiring, which Raster's checks find and
+    /// their proof shows (`iwebs challenge build --prove-wiring`).
     #[arg(long, value_enum, default_value = "output")]
     fault: ClaimFaultArg,
 

@@ -404,19 +404,17 @@ claim with that id (`claims(bytes32)`), as iris-backend does.
 
 **`iwebs challenge build --specification <file> --submission <dir>/claim_submission.json`**
 builds the challenge from that directory and the challenger's own
-specification. The case is the `case.toml` beside the submission. Every stage is run on the
-inputs the claim's checkpoint names for it: nothing is tokenized and no
-output is found by the native run, since the stages check what they are
-given. The command writes the pipeline the checkpoints describe
-(`claim_arranged.toml`, beside the run's own manifest) and prints each input
-the claim gives a stage otherwise than the pipeline does. For a claim arranged
-as the pipeline it is the pipeline. The run is compared with the posted list hash
-by hash, and the first stage whose output differs is replayed on those same
-inputs; the command checks that the replay ran on the input list the
-checkpoint commits to and ended in another output. It stops when a
-checkpoint names a value that is no earlier stage's output and none the pipeline
-holds, or another program than the pipeline runs that stage with: such a claim
-is one `iwebs claim audit` rules on. `iwebs challenge post` and `iwebs evm
+specification. The case is the `case.toml` beside the submission. Before
+any stage runs, Raster's checks hold the claim's checkpoints to the pipeline's
+structure. A claim wired otherwise than the pipeline is void by their proof,
+which `--prove-wiring` makes, and the command ends there with no stage run.
+For a claim wired as the pipeline is, every stage is run on the inputs the
+pipeline gives it, which are the ones its checkpoint names: nothing is
+tokenized and no output is found by the native run, since the stages check
+what they are given. The run is compared with the posted list hash by hash,
+and the first stage whose output differs is replayed on those same inputs;
+the command checks that the replay ran on the input list the checkpoint
+commits to and ended in another output. `iwebs challenge post` and `iwebs evm
 challenge` then take the same directory as the claim's.
 
 **`iwebs challenge fetch --challenge <challenge_submission.json> --out <commit.bin>`**
@@ -443,12 +441,13 @@ honest party runs.
   which one input is not its producer's output. The second posts its own
   input list beside the honest ones. Raster's checks find both, and their
   proof voids the claim.
-- `--fault arrangement [--input <name>]` writes a lie a replay shows on other
-  inputs than the pipeline's: the stage is given, for one input, the value an
-  earlier stage of the same program is given (another layer's weights,
-  another range's marks, another stage's output), and its checkpoint still
-  states the output of a run that was given the right one. An audit finds
-  nothing in it.
+- `--fault arrangement [--input <name>]` writes a third lie about the wiring:
+  the stage is given, for one input, the value an earlier stage of the same
+  program is given (another layer's weights, another range's marks, another
+  stage's output), and its checkpoint still states the output of a run that
+  was given the right one. Every such value is one a challenger holds, and an
+  audit finds nothing in it. Raster's checks find it, and their proof voids
+  the claim.
 - `--fault verdict --stage <the last check>` writes the lie of a claimer
   whose claimed output is not the model's. Give it a claim built with such
   ids (`claim build --output-ids`), whose own record is not valid. The

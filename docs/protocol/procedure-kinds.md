@@ -131,7 +131,7 @@ there is naming it for all of them:
 | `iwebs claim build` | Builds the procedure kind's pipeline and records the name in the frozen run and the submission |
 | `iwebs claim pins` | Writes what a contract of the specification's procedure kind over its models pins |
 | `iwebs claim check` | Requires the submission to be of the specification's procedure kind and to hold what a claim of it does, each inference to be of the model the specification names for it, and the claim's last stage to run that procedure kind's result program |
-| `iwebs challenge build` | Refuses a specification that names another procedure kind than the claim's, then rebuilds the claim's arrangement from what the claim froze: the text, the source inputs, the forms and each inference's claimed ids |
+| `iwebs challenge build` | Refuses a specification that names another procedure kind than the claim's, then rebuilds the claim's run from what the claim froze: the text, the source inputs, the forms and each inference's claimed ids |
 
 ## The consensus procedure kind
 

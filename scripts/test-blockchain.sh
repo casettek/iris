@@ -4,15 +4,16 @@
 # a claim that lies in each known way must be caught the way the protocol
 # catches it:
 #
-#   - a checkpoint that names an unapproved program, or an input that is not
-#     an earlier stage's output, a pinned commitment or a posted value: the
-#     contract takes the claim, and voids it on the spot when pointed at the
-#     checkpoint;
-#   - a stage given a value the claim may name in a place the pipeline does not
-#     give it, and a verdict stated valid that the check did not reach: the
-#     contract takes the claim and refuses every on-the-spot question, and a
-#     challenger's replay of the stage on the inputs its checkpoint names is a
-#     challenge the contract admits.
+#   - a claim wired otherwise than the pipeline (a checkpoint that names an
+#     unapproved program, an input that is not an earlier stage's output, the
+#     import's or a posted value, or a value in another place than the
+#     pipeline gives it): the contract takes the claim, Raster's checks find
+#     the checkpoint with no stage run, and the contract voids the claim on
+#     their proof;
+#   - another output than a stage's, and a verdict stated valid that the
+#     check did not reach: the contract takes the claim and refuses every
+#     on-the-spot question, and a challenger's replay of the stage on the
+#     inputs its checkpoint names is a challenge the contract admits.
 #
 # Before those, the contracts' own tests run (a real fault proof against
 # `submitFaultProof`), and the contract is held to IWEBS on changed copies of
@@ -232,13 +233,15 @@ wired_lie() (
     "$iwebs" claim fetch --submission "$out/$name-lie/claim_submission.json" --specification "$specification" --out "$out/$name"
     mkdir -p "$out/$name-challenge"
     cd "$out/$name-challenge"
-    # The build proves the fault before it runs anything. It goes on to
-    # replay a claim whose every value a challenger holds, and stops at one
-    # that names a value nobody holds: either way the proof is what is used.
+    # The build finds the fault, proves it and ends there, with no stage run.
     "$iwebs" challenge build --specification "$specification" \
-        --submission "$out/$name/claim_submission.json" --prove-wiring > build.log 2>&1 || true
+        --submission "$out/$name/claim_submission.json" --prove-wiring > build.log 2>&1 || {
+        tail -5 build.log >&2
+        exit 1
+    }
     grep '^wiring' build.log
     expect build.log "wiring fault at checkpoint"
+    expect build.log "no stage is run"
     local proof
     proof=$(sed -n 's/^wiring proof: \(.*\) ([0-9.]*s)$/\1/p' build.log | tail -1)
     [ -f "$proof" ] || {

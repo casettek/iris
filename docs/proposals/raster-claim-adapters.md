@@ -1,8 +1,7 @@
 # Raster's claim on the blockchains, read by adapters in IWEBS
 
 Proposed and taken November 28, 2026: IWEBS adopts Raster's rules for how a pipeline is wired
-in place of its own. Steps 1 to 3 are built. Step 4, what is left to delete, is not. It
-replaces step 3 of
+in place of its own. All four steps are built. It replaces step 3 of
 [Following Raster's pipeline structure commitment](raster-pipeline-structure.md).
 
 Two conditions hold the design:
@@ -143,7 +142,7 @@ wrapper with a native one.
 
 The claims contract pins one more program id when it is deployed: Raster's check program.
 
-## What went, and what is left to go
+## What went
 
 Gone:
 
@@ -155,12 +154,15 @@ Gone:
 - IWEBS's own hash of a checkpoint and its own root over them. The checkpoint list stays as
   a file, and its `input_sources` are no longer committed to.
 
-Left, as step 4:
+Gone with step 4:
 
-- `challenge build` goes on to run and replay a claim after Raster's checks find it wired
-  wrongly. It should stop at the proof. `blockchain/host/src/arrangement.rs`, which binds
-  every stage to what its checkpoint names, goes with that.
-- IWEBS's own tree in `procedure_definition::encoding`, which nothing calls.
+- `challenge build` ends at a wiring fault. It went on to run and replay the claim as its
+  checkpoints arranged it. `blockchain/host/src/arrangement.rs`, which bound every stage to
+  what its checkpoint named, went with that, and so did the expanded stages and the claimed
+  producers it read in `procedure/pipeline`. A claim that passes Raster's checks gives every
+  stage what the pipeline gives it, so the run prepared from its posted inputs is the run to
+  compare.
+- IWEBS's own tree in `procedure_definition::encoding`, which nothing called.
 
 `InputManifest.sol` stays, for the readable rule, and
 `blockchain/rules/src/checks/stage_dispute.rs`, which is the rule `submitFaultProof`
@@ -196,7 +198,9 @@ applies.
    and one of a relay through the contracts: each is accepted, Raster's proof of it is made,
    and the contract voids it on the proof. The contracts' own tests hold a kept proof
    (`wiring_proof.json`) and the two rules a contract judges itself.
-4. **What is left to go.** Not built.
+4. **What was left to go.** Built. The parity gate holds `challenge build` to ending at
+   each of the eight wiring faults with no stage run, and the blockchain tier to proving
+   six of them from there.
 
 ## Later: Raster's defence proof
 

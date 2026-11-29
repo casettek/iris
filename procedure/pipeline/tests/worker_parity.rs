@@ -830,7 +830,6 @@ fn challenge_cleanup_child() {
                 procedure_pipeline::pipeline_runner::NativeStageBackend::InProcess,
             claimed_hashes_path: path,
             claimed_hashes: hashes,
-            claimed_sources: None,
         })
         .unwrap();
     assert_eq!(result.divergence.unwrap().checkpoint_index, stop);

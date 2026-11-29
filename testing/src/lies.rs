@@ -45,10 +45,10 @@ pub enum CorruptFault {
     /// give it: the value an earlier stage of the same program is given for
     /// that input, such as another layer's weights, another range's marks or
     /// another stage's output. Every such value is one a challenger holds,
-    /// so no comparison voids the claim. The stage's own checks say what it
-    /// was given, and the checkpoint states the output of a run that was
-    /// given the right value: a replay of the stage on the inputs the
-    /// checkpoint names shows it. The named input, or the first that an
+    /// so no comparison of the claim's values voids it, and the checkpoint
+    /// states the output of a run that was given the right value. Raster's
+    /// checks hold the stage to the one value the pipeline gives it, and
+    /// their proof voids the claim. The named input, or the first that an
     /// earlier stage of the program is given another value for.
     Arrangement(Option<String>),
     /// The verdict: the check's record states that every claimed token is

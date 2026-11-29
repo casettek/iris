@@ -108,12 +108,7 @@ decided. The last is what Raster would have to change.
 
 - **A claim whose list of stages is not the pipeline's.** Raster's checks
   state it as a fault of the layout, and their proof voids the claim. No test
-  tells that lie. `challenge build` still refuses to run a claim that repeats
-  a stage name or names one the pipeline lacks.
-- **`challenge build` runs a claim after finding it wired wrongly.** It
-  reports what Raster's checks find, proves it when asked, and goes on to run
-  and replay the claim as its checkpoints arrange it. It should stop at the
-  proof ([what is left](../proposals/raster-claim-adapters.md#what-went-and-what-is-left-to-go)).
+  tells that lie.
 - **The claims contract is 138 bytes under the size a contract may be.** Three
   libraries already hold what could be moved out of it.
 - **No fault proof of a full-size stage.** The proofs made so far are of a

@@ -122,17 +122,18 @@ the pipeline then checks it.
   token marks the claim did not post: a contract takes each claim, an audit
   of it read back (`iwebs claim audit`) must find nothing, since none is a
   fault a contract judges itself, and `challenge build --submission` must
-  report that Raster's checks find the wiring wrong at that checkpoint. An
-  audit of a claim that lies only about an output must find none.
+  report that Raster's checks find the wiring wrong at that checkpoint and
+  end there, with no stage run. An audit of a claim that lies only about an
+  output must find none.
   Four lying claims give a stage a value every challenger holds, in a place
   the pipeline does not give it: another layer's weights (`arranged-pinned`),
   another range's marks (`arranged-posted`), another stage's output
   (`arranged-piped`) and the empty value where an earlier stage's output
   belongs (`arranged-empty`). A contract takes each, an audit of it must find
   nothing, and Raster's checks must find each at the checkpoint that lies.
-  `challenge build --submission` must also replay that stage on the input
-  list the lying checkpoint commits to, and a contract's admission must
-  accept the challenge as one about that checkpoint.
+  `challenge build --submission` must end there, with no stage run: the
+  blockchain tier proves such a fault and has the contract void the claim on
+  the proof.
   A fifth is a claim of ids that are not the model's with its verdict forged
   (`forged-verdict`): it must arrive with a valid record, an audit must find
   nothing, Raster's checks must find its wiring right, and the challenger must

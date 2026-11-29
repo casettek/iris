@@ -43,10 +43,6 @@ pub struct CheckpointHashChallengeConfig {
     pub native_stage_backend: NativeStageBackend,
     pub claimed_hashes_path: PathBuf,
     pub claimed_hashes: Vec<String>,
-    /// The producers each of the claim's checkpoints points at, for a run of
-    /// the pipeline as the claim arranges it (see
-    /// [`CheckpointHashVerifier::claimed_sources`]).
-    pub claimed_sources: Option<Vec<std::collections::BTreeMap<String, u32>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +117,6 @@ impl CheckpointedInferenceExecutor {
             CheckpointHashVerifier {
                 claimed_hashes_path: config.claimed_hashes_path,
                 claimed_hashes: config.claimed_hashes,
-                claimed_sources: config.claimed_sources,
             },
         )?;
         let (results, consensus) = results(

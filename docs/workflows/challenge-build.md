@@ -110,30 +110,33 @@ manifests as it posted them, the inputs its run was given (`posted_run.bin`),
 and the case they hold, as `case.toml` ([the blockchains](../blockchain/overview.md#starting-from-the-blockchains)).
 The specification is the challenger's own, and `challenge build --submission`
 reads the case from beside the submission.
-`challenge build --submission` runs every stage on the inputs the claim's
-checkpoint names for it, each of which the claim posted, the procedure
-pins or an earlier stage made. It tokenizes nothing and runs no native
-inference: the stages check the marks and the claimed ids they are given,
-and `--output-ids` is not used. It writes the pipeline the checkpoints
-describe as `claim_arranged.toml` beside the run's manifest and prints a
-line for each input the claim gives a stage otherwise than the pipeline does
-(`checkpoint 61 (range_p1_l2) gives layer another value than the pipeline
-does`). It compares the run with the posted list hash by hash, prints `stage
-to replay: <stage>` for the first that differs, and replays that stage on the
-same inputs. From there the flow and the outputs are the ones above. It
-stops when a checkpoint names a value nobody holds or another program than
-the pipeline's, which is a claim for `iwebs claim audit`.
+Before any stage runs, `challenge build --submission` holds the claim's
+checkpoints to the pipeline's structure with Raster's own checks, and prints
+what they find: `wiring: no fault`, or `wiring fault at checkpoint 61
+(range_p1_l2): stage 61 did not load layer from where the structure says`.
+Raster pins the one value each stage is given, so these checks find a value in
+another place with nothing run.
 
-Before any stage runs, it holds the claim's checkpoints to the pipeline's
-structure with Raster's own checks, and prints what they find: `wiring: no
-fault`, or `wiring fault at checkpoint 61 (range_p1_l2): stage 61 did not load
-layer from where the structure says`. Raster pins the one value each stage is
-given, so these checks find a value in another place with nothing run. With
+A claim with a wiring fault is void by Raster's proof of it, and the command
+ends there: `no stage is run: the claim is void as it is wired`. With
 `--prove-wiring` the fault is proven with Raster's check program and wrapped
 as one Groth16 proof, written as `wiring_proof.bin` beside the run's manifest
 with `wiring_proof.json`, which says what it proves. That needs a prover and
-Docker. No contract takes this proof yet:
-[the proposal](../proposals/raster-claim-adapters.md) says what would.
+Docker. `iwebs claim audit --wiring-proof` holds the proof to the claim, and
+the claims contract voids the claim on it
+([the local blockchains](../../blockchain/devstack/README.md)). A stage's
+input list that Raster's checks cannot read ends the command the same way,
+with no proof to make: a contract voids such a claim by its own rule, which
+`iwebs claim audit` finds.
+
+A claim with no wiring fault gives every stage what the pipeline gives it. The
+command runs every stage on those inputs, each of which the claim posted, the
+procedure pins or an earlier stage made. It tokenizes nothing and runs no
+native inference: the stages check the marks and the claimed ids they are
+given, and `--output-ids` is not used. It compares the run with the posted
+list hash by hash, prints `stage to replay: <stage>` for the first that
+differs, and replays that stage on the same inputs. From there the flow and
+the outputs are the ones above.
 
 See [Fault proving](fault-prove.md) for `test corrupt-challenge` and `fault prove`.
 

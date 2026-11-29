@@ -188,14 +188,15 @@ the final record.
 | A stage's output is not what its program gives on its inputs | A challenger, replaying that stage and posting the trace (`submitChallenge`) | The challenge stands unless the claimer answers it |
 | A challenge's trace is itself wrong | The claimer, with a Raster fault proof of one window of it (`submitFaultProof`) | The challenge is dismissed |
 
-The fourth row covers more than a miscomputed layer. A stage given a value
-from the wrong place (another layer's weights, another range's marks) states
-a fault when it is run honestly, so a claim that states a clean output for it
-has a false output. So has a claim whose output tokens are not the model's:
-the check stage says so, and a claim that states a valid verdict lies about
-that stage. Both are found by running every stage on the inputs its
-checkpoint names and replaying the first whose output differs
-([challenge build](../workflows/challenge-build.md)).
+The fourth row covers more than a miscomputed layer. A claim whose output
+tokens are not the model's has a false output too: the check stage says so,
+and a claim that states a valid verdict lies about that stage. Both are found
+by running every stage on the inputs the pipeline gives it and replaying the
+first whose output differs
+([challenge build](../workflows/challenge-build.md)). A stage given a value
+from the wrong place (another layer's weights, another range's marks) is not
+of this row: it is a claim wired otherwise than the pipeline, which Raster's
+proof voids with nothing run.
 
 The second and third rows need no replay and have no answer: the contract
 reads the claim's own checkpoint, its procedure and what it posted, and
