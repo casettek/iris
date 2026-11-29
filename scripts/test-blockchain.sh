@@ -32,9 +32,11 @@
 #   --deploy       build and deploy the contracts first (new addresses: claims
 #                  made before are not on them)
 #   --real-model   also build a claim of this specification's model, on the
-#                  `case.toml` beside it, and make the two replayed lies of it. Its check stage is long enough to
+#                  `case.toml` beside it, and make one wired lie and the two
+#                  replayed lies of it. Its check stage is long enough to
 #                  replay, which the small model's is not. A few minutes on a
-#                  GPU build for a short prompt; no proof is made.
+#                  GPU build for a short prompt; the one proof made is of the
+#                  wiring.
 #
 # Needs the local blockchains up (`just devstack-up`), the contracts deployed, and
 # a parity run of the gemma family's small model for the small claims (`just
@@ -435,8 +437,11 @@ fi
 if [ -n "$real_specification" ]; then
     step blockchain-real-claims "real model: an honest claim and one of other ids built" \
         build_claims real- "$real_specification"
-    # No wiring proof of a real model's claim is made here: the proof is of
-    # the whole checkpoint list, and the small model's stands for it.
+    # One wiring proof of a real model's claim. The proof opens a few
+    # checkpoints of the list and reads one stage's input list, and nothing
+    # of the model.
+    step blockchain-real-wired "real model, another layer's weights: voided by Raster's proof" \
+        wired_lie real-wired real-honest "$real_specification" --stage range_p0_l1 --fault arrangement --input layer
     step blockchain-real-output "real model, another output: challenged by a replay" \
         replayed_lie real-output real-honest "$real_specification" range_p0_l1 yes no
     step blockchain-real-verdict "real model, forged verdict: challenged by a replay" \

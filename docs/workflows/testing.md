@@ -72,7 +72,7 @@ committed at a window of two.
 just devstack-up        # the local blockchains, once
 just devstack-deploy    # the contracts, once per restart of the blockchains and after any contract change
 just test-blockchain
-just test-blockchain --real-model specification.toml
+just test-blockchain --real-model <specification>
 ```
 
 The tier sends real transactions to the local EVM node and posts to the local
@@ -87,11 +87,15 @@ followed only as far as the replay. The tier also builds a claim of the
 `verify-relay` procedure kind, on the run the gate's relay scenario made: the
 contract must take it and agree with IWEBS on changed copies of it, and a lie
 in its second inference must be challenged by a replay of a run rebuilt from
-what the claim posted. `--real-model <specification>` adds a
-claim of that specification's model on the `case.toml` beside it, another layer's weights given to one of its
-stages, and the forged verdict, each of which must end in a challenge the
-contract accepts. With a short prompt on a GPU build that adds a few minutes.
-No proof is made.
+what the claim posted. `--real-model <specification>` adds a claim of that
+specification's model on the `case.toml` beside it, and three lies of it.
+Another layer's weights given to one of its stages must be voided on Raster's
+proof. Another output stated for a stage, and the forged verdict, must each
+end in a challenge the contract accepts. The specification names a verifying
+procedure kind (`verify-single`): the one at the root names a generating one,
+which makes no claim. With a short prompt on a GPU build that adds a few
+minutes. The one proof made is of the wiring, which reads nothing of the
+model.
 
 To have the other tiers post to the local Celestia node in place of the
 stand-in directory, set `IWEBS_TEST_CELESTIA=1`:

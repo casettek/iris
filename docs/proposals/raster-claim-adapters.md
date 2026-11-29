@@ -175,8 +175,10 @@ applies.
   wraps the result, which needs a prover and Docker. On the small test models, with 87 and
   262 checkpoints, finding the fault, proving it and wrapping the proof takes 22 to 42
   seconds. The proof is 256 bytes, and a contract takes it for about 380,000 gas. Raster
-  measures the check at about 18.5 million cycles for a pipeline of 1,420 stages. No proof
-  of a real model's claim has been made.
+  measures the check at about 18.5 million cycles for a pipeline of 1,420 stages. The proof
+  opens a few checkpoints of the list and reads one stage's input list, and nothing of the
+  model: of a claim of gemma E2B on a short prompt, with 146 checkpoints, it took 35
+  seconds, and the contract took it for the same gas.
 - **A claim costs more to submit.** The small model's claim takes about 1,181,000 gas, and
   a relay's, with twice the inputs, about 2,300,000.
 - **The adapters follow Raster's encodings.** A change in Raster to the header, a leaf or
@@ -215,5 +217,3 @@ three proofs wrapped as one. It is not part of the steps above.
 - **Two commitments to one output** is as before: Raster's leaf holds both, its wiring check
   reads one and a dispute reads the other.
 - **Short stages** are as before.
-- **No wiring proof of a real model's claim** has been made
-  ([what is open](../protocol/open.md)).
