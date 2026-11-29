@@ -16,10 +16,10 @@ use blockchain_rules::availability::{
     RequiredPosting,
 };
 use blockchain_rules::checks::{
-    check_origin, check_procedure_kind, check_stated_records, check_submission,
+    check_header, check_origin, check_procedure_kind, check_stated_records, check_submission,
     first_unapproved_stage, raster_boundary_mismatch, ChallengeRefusal, CheckpointHashes,
-    ClaimSubmission, LinkCheck, ResultInOutput, StageAdmission, StatedInference,
-    SubmittedConsensus, SubmittedRecord, SubmittedResult, CONTRACT_PINS_JSON,
+    ClaimSubmission, ResultInOutput, StageAdmission, StatedInference, SubmittedConsensus,
+    SubmittedRecord, SubmittedResult, CONTRACT_PINS_JSON,
 };
 use blockchain_rules::registry::{Procedure, Registry};
 use procedure_definition::{
@@ -337,11 +337,25 @@ fn check_claim_dir(
     // checks': each record and the results are the ones submitted. A claim
     // whose submission is not what its own checkpoints commit to is refused
     // here, so no dispute is about a record.
+    let posted = posted.unwrap_or_default();
     lines.push(CheckLine {
         check: "submission: records and results are the ones its checkpoints commit to",
-        rejection: check_stated_records(pins, &submission, &posted.unwrap_or_default())
+        rejection: check_stated_records(pins, &submission, &posted)
             .err()
             .map(|rejection| rejection.to_string()),
+    });
+    // Raster's header of the claim: of the procedure's structure and the
+    // import's inputs, and over nothing the claim did not post.
+    lines.push(CheckLine {
+        check: "submission: Raster's header is made of the procedure and of what was posted",
+        rejection: check_header(
+            &contract.structure_digest,
+            &contract.inputs,
+            &submission,
+            &posted.run_inputs,
+        )
+        .err()
+        .map(|rejection| rejection.to_string()),
     });
 
     let list_path = dir.join(CHECKPOINTS_TXT);
@@ -392,55 +406,61 @@ fn check_claim_dir(
         rejection,
     });
 
-    // Every input a stage takes from an earlier stage is that stage's
-    // committed output, or an empty value: the first one that is not is where
-    // a challenger would point. A stage naming an unapproved program has no
-    // inputs to check and is reported above.
+    // Every stage's input list can be read: the first that cannot is where
+    // a challenger would point. How the stages are wired is not asked here:
+    // Raster's checks say, of the claim and the pipeline's structure
+    // (`iwebs challenge build`).
+    let input_list = |stage: &str| -> Result<Vec<u8>> {
+        let path = dir.join(stage).join("input_manifest.json");
+        fs::read(&path).with_context(|| format!("failed to read {}", path.display()))
+    };
     let mut rejection = None;
-    'stages: for (stage, checkpoint) in list.checkpoints.iter().enumerate() {
-        let Some(program) = pins.program(&checkpoint.program_commitment) else {
-            continue;
-        };
-        let manifest_path = dir.join(&checkpoint.stage).join("input_manifest.json");
-        let manifest = fs::read(&manifest_path)
-            .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-        for input in &program.piped_inputs {
-            let producer = checkpoint
-                .input_sources
-                .get(&input.name)
-                .and_then(|index| list.checkpoints.get(*index as usize));
-            match hashes.check_link(
-                pins,
-                stage as u32,
-                checkpoint,
-                &manifest,
-                &input.name,
-                producer,
-            ) {
-                Ok(LinkCheck::Linked) => {}
-                Ok(LinkCheck::Void(fault)) => {
+    for (stage, checkpoint) in list.checkpoints.iter().enumerate() {
+        let manifest = input_list(&checkpoint.stage)?;
+        if let Some(fault) = hashes
+            .check_readable(stage as u32, checkpoint, &manifest)
+            .map_err(refusal)?
+        {
+            rejection = Some(format!("stage {stage} ({}): {fault}", checkpoint.stage));
+            break;
+        }
+    }
+    lines.push(CheckLine {
+        check: "challenge admission: every stage's input list can be read",
+        rejection,
+    });
+
+    // Each record a contract takes is from the check the result stage read.
+    let mut rejection = None;
+    let stated = posted
+        .records
+        .iter()
+        .find(|stated| stated.checkpoints_root == submission.checkpoints_root);
+    if let (Some(stated), Some(result)) = (stated, list.checkpoints.last()) {
+        let manifest = input_list(&result.stage)?;
+        for (input, position) in &stated.result_inputs {
+            let Some(producer) = list.checkpoints.get(*position as usize) else {
+                rejection = Some(format!(
+                    "the records name checkpoint {position} for `{input}`, and the claim has \
+                     no such checkpoint"
+                ));
+                break;
+            };
+            match hashes.check_read_check(stated, result, &manifest, input, producer) {
+                Ok(None) => {}
+                Ok(Some(fault)) => {
                     rejection = Some(format!(
-                        "stage {stage} ({}) input `{}`: {fault}",
-                        checkpoint.stage, input.name
+                        "the result stage's input `{input}`, read at checkpoint {position}: \
+                         {fault}"
                     ));
-                    break 'stages;
-                }
-                // A producer index past the end of the list: a challenger
-                // has no checkpoint to present, and the claim has none either.
-                Err(ChallengeRefusal::ProducerNotPresented { producer, .. }) => {
-                    rejection = Some(format!(
-                        "stage {stage} ({}) input `{}`: its checkpoint names checkpoint \
-                         {producer} as the producer, and the claim has no such checkpoint",
-                        checkpoint.stage, input.name
-                    ));
-                    break 'stages;
+                    break;
                 }
                 Err(other) => return Err(refusal(other)),
             }
         }
     }
     lines.push(CheckLine {
-        check: "challenge admission: every piped input is an earlier checkpoint's output",
+        check: "challenge admission: every record is read from the check the result stage read",
         rejection,
     });
 

@@ -98,7 +98,7 @@ takes.
 | Command | What it does |
 | --- | --- |
 | `iwebs claim fetch` | Read a submitted claim back from the layer into a new directory, with the case it posted. A challenger starts here. |
-| `iwebs claim audit` | Ask of a fetched claim what no replay shows: that every stage names an approved program and every input is an earlier stage's output, a pinned commitment or a posted value. Nothing is run. A fault found voids the claim on the spot. |
+| `iwebs claim audit` | Ask of a fetched claim what no replay shows and a contract judges itself: that every stage's input list can be read and every record is read from the check the result stage read, and of a wiring proof whether it is of this claim. Nothing is run. A fault found voids the claim on the spot. |
 | `iwebs challenge build` | Run every stage on the inputs the claim names, and replay through Raster the first stage whose output differs. |
 | `iwebs challenge post` | Post the replay's trace and write the challenge's submission. |
 | `iwebs challenge check` | Make the checks a contract makes when a challenge arrives. |

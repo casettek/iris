@@ -287,6 +287,12 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
     claim.claimer = claimer.clone();
     claim.checkpoint_count = hashes.len() as u32;
     claim.checkpoints_root = checkpoints_root(&hashes)?;
+    // A liar states the result stage's outputs as its own list has them, so
+    // that the claim is wrong in the one way it was made wrong.
+    if let Some(last) = list.checkpoints.last() {
+        claim.raster.result_payload = last.output_sha256.clone();
+        claim.raster.result_structural = last.output_commitment.clone();
+    }
     claim.availability.clear();
 
     fresh_dir(&options.out_dir)?;

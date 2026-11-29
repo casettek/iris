@@ -32,8 +32,18 @@ mod tests {
     fn claim_artifacts_summarize_pipeline_outputs() {
         let base = temp_dir("claim-artifacts");
         fs::create_dir_all(&base).unwrap();
-        write_stage(&base, "stage_a", "aaa", b"stage-a");
-        write_stage(&base, "stage_b", "bbb", b"stage-b");
+        write_stage(
+            &base,
+            "stage_a",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            b"stage-a",
+        );
+        write_stage(
+            &base,
+            "stage_b",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            b"stage-b",
+        );
         fs::write(
             base.join(EXECUTION_TIMES_JSON),
             r#"{"version":2,"stages":[{"name":"stage_b","exec_duration_ns":20},{"name":"stage_a","exec_duration_ns":10}],"total_exec_duration_ns":30}"#,
@@ -52,7 +62,10 @@ mod tests {
         let bundle: ClaimBundle = serde_json::from_slice(&fs::read(&bundle_path).unwrap()).unwrap();
 
         assert_eq!(list.checkpoints[0].stage, "stage_b");
-        assert_eq!(list.checkpoints[0].output_commitment, "bbb");
+        assert_eq!(
+            list.checkpoints[0].output_commitment,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
         assert_eq!(list.checkpoints[1].stage, "stage_a");
         assert_eq!(checkpoint_hashes(&list).unwrap().len(), 2);
         assert_eq!(fs::read_to_string(&hashes_path).unwrap().lines().count(), 2);
@@ -65,7 +78,9 @@ mod tests {
             bundle.output,
             ClaimEndpoint {
                 stage: String::from("stage_a"),
-                commitment: String::from("aaa")
+                commitment: String::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                )
             }
         );
 
@@ -145,7 +160,7 @@ mod tests {
             serde_json::from_slice(&fs::read(&challenge_trace_path).unwrap()).unwrap();
         assert_eq!(
             challenge_trace.raster_output_commitment,
-            "raster-commitment"
+            "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"
         );
 
         fs::remove_dir_all(base).unwrap();
@@ -189,7 +204,7 @@ mod tests {
             write_stage(
                 &replay_package.replay_run_dir,
                 &replay_package.stage,
-                "claimed",
+                "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
                 b"claimed-output",
             );
             let replay =
@@ -220,7 +235,7 @@ mod tests {
             assert!(error.contains("native/Raster checkpoint parity mismatch"));
             assert!(error.contains("stage `stage_a`"));
             assert!(error.contains("output_commitment differs"));
-            assert!(error.contains("native `raster-commitment`, Raster `claimed`"));
+            assert!(error.contains("native `5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c`, Raster `c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1`"));
             assert_no_challenge_artifacts(&base.join("challenge"));
             // Keep replay evidence available to diagnose the parity failure.
             assert_eq!(
@@ -301,12 +316,19 @@ mod tests {
         let native_run_dir = base.join("native");
         let replay_run_dir = base.join("challenge").join("raster-replay");
         for run_dir in [&native_run_dir, &replay_run_dir] {
-            write_stage(run_dir, "stage_a", "raster-commitment", b"raster-output");
+            write_stage(
+                run_dir,
+                "stage_a",
+                "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+                b"raster-output",
+            );
         }
         let recomputed =
             read_checkpoint_from_stage_dir("stage_a", &native_run_dir.join("stage_a")).unwrap();
         let claimed = Checkpoint {
-            output_commitment: String::from("claimed"),
+            output_commitment: String::from(
+                "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+            ),
             output_sha256: format!("{:x}", Sha256::digest(b"claimed-output")),
             ..recomputed.clone()
         };

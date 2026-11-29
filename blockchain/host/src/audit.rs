@@ -1,6 +1,6 @@
-//! What is wrong with a fetched claim that no replay shows: the questions
-//! a contract can be asked of each checkpoint on the spot, each with what
-//! the contract is expected to answer.
+//! What is wrong with a fetched claim that no replay shows: the faults a
+//! contract can be shown on the spot, each as the call that shows it, with
+//! what the contract is expected to answer.
 
 use std::fs;
 use std::path::PathBuf;
@@ -22,13 +22,18 @@ pub struct AuditClaimOptions {
     /// A specification of the procedure the claim names.
     pub specification_path: PathBuf,
     pub pins_path: Option<PathBuf>,
+    /// A wiring proof of the claim, as `challenge build --prove-wiring`
+    /// wrote it: Raster's check program's proof of a fault, wrapped.
+    pub wiring_proof_path: Option<PathBuf>,
 }
 
 /// One thing wrong with a claim that no replay shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditFault {
-    /// The position in [`ClaimAudit::calls`] of the call that points at it.
+    /// The position in [`ClaimAudit::calls`] of the call that shows it.
     pub call: usize,
+    /// The checkpoint it is about. For a wiring proof, the stage its fault
+    /// names, or zero for a fault of the pipeline as a whole.
     pub checkpoint: u32,
     pub stage: String,
     /// The input, for a fault of an input.
@@ -40,32 +45,33 @@ pub struct AuditFault {
 #[derive(Debug, Clone)]
 pub struct ClaimAudit {
     pub checkpoints: usize,
-    pub programs_approved: usize,
-    /// Inputs that are what the procedure says they must be: an earlier
-    /// stage's output, a pinned commitment, or a value the claim posted.
-    pub inputs_linked: usize,
+    /// The stages whose input list can be read.
+    pub input_lists_read: usize,
+    /// The records a contract takes from the check the result stage read.
+    pub records_held: usize,
     pub faults: Vec<AuditFault>,
-    /// Every question a contract can be asked of the claim with no replay:
-    /// for each checkpoint whether its program is approved, and for each
-    /// input its program takes from an earlier stage whether it is that
-    /// stage's output. Each is the contract call with `expected`: the fault
-    /// it records (`void`) or the error it reverts with (`revert`).
+    /// Every fault a contract can be shown of the claim with no replay, each
+    /// as the contract call with `expected`: the fault it records (`void`)
+    /// or the error it reverts with (`revert`). For each checkpoint, whether
+    /// its input list can be read; for each input a record is read through,
+    /// whether the check the claim's records name is the one the result
+    /// stage read; and the wiring proof, when one is given.
     pub calls: Vec<serde_json::Value>,
 }
 
-/// What is wrong with a claim that no replay shows: a checkpoint that names
-/// a program outside the approved set, or an input that is not what an
-/// earlier checkpoint produced, not a pinned commitment, or not a value the
-/// claim posted.
+/// What is wrong with a claim that no replay shows.
 ///
-/// A replay runs the program a checkpoint names on the inputs it names, so a
-/// challenger asks these two things first, of every checkpoint, from the
-/// claim's own files and the procedure alone. Nothing is run. A fault
-/// found here is pointed at with `voidClaim`, and the
-/// claim is void: there is no challenge to post and nothing to answer.
+/// How the claim's stages are wired is Raster's to judge, and its proof is
+/// what voids a claim wired wrongly: `challenge build --prove-wiring` makes
+/// one, and it is asked about here when it is given. Two things a contract
+/// judges itself, from the claim's own files: that every stage's input list
+/// can be read, and that each record is read from the check the result stage
+/// read. Nothing is run. A fault found here is shown with `voidClaim`, and
+/// the claim is void: there is no challenge to post and nothing to answer.
 pub fn audit_claim(options: AuditClaimOptions) -> Result<ClaimAudit> {
-    use blockchain_evm::{abi_encode, checkpoint_fault_token, claim_id, InputQuestion};
-    use blockchain_rules::checks::{CheckpointHashes, LinkCheck, StageAdmission};
+    use blockchain_evm::{abi_encode, claim_id, shown_fault_token, Shown};
+    use blockchain_rules::checks::CheckpointHashes;
+    use raster_core::pipeline_structure::checks::PipelineFaultKind;
 
     let submission: ClaimSubmission = read_json(&options.submission_path)?;
     let procedure = crate::claim_check::spec_procedure(
@@ -80,7 +86,6 @@ pub fn audit_claim(options: AuditClaimOptions) -> Result<ClaimAudit> {
         options.specification_path.display(),
         procedure.id()
     );
-    let pins = &procedure.programs;
     let dir = parent(&options.submission_path)?;
     let hashes_path = dir.join(CHECKPOINTS_TXT);
     let opened = CheckpointHashes::open(
@@ -99,138 +104,170 @@ pub fn audit_claim(options: AuditClaimOptions) -> Result<ClaimAudit> {
         list.checkpoints.len()
     );
     let claim = claim_id(&submission)?;
-    let posted = submission.posted_run_inputs();
+    let input_list = |stage: &str| -> Result<Vec<u8>> {
+        let path = dir.join(stage_dir_name(stage)?).join(INPUT_MANIFEST_JSON);
+        fs::read(&path).with_context(|| {
+            format!(
+                "failed to read {}: audit the directory `iwebs claim fetch` wrote",
+                path.display()
+            )
+        })
+    };
 
     let mut audit = ClaimAudit {
         checkpoints: hashes.len(),
-        programs_approved: 0,
-        inputs_linked: 0,
+        input_lists_read: 0,
+        records_held: 0,
         faults: Vec::new(),
         calls: Vec::new(),
     };
+    let expected = |verdict: &std::result::Result<
+        Option<blockchain_rules::checks::ClaimFault>,
+        blockchain_rules::checks::ChallengeRefusal,
+    >| match verdict {
+        Ok(None) => serde_json::json!({ "revert": "NoFault" }),
+        Ok(Some(fault)) => serde_json::json!({ "void": fault.name() }),
+        Err(refusal) => serde_json::json!({ "revert": refusal.name() }),
+    };
+
+    // Every stage's input list can be read.
     for (index, checkpoint) in list.checkpoints.iter().enumerate() {
         let position = index as u32;
         let path = procedure_definition::checkpoint_opening(&hashes, index)?;
-        let refused =
-            |refusal| anyhow::anyhow!("checkpoint {index} (`{}`): {refusal}", checkpoint.stage);
-        let approved = matches!(
-            opened
-                .admit_stage_challenge(pins, position, checkpoint)
-                .map_err(refused)?,
-            StageAdmission::Disputed { .. }
-        );
+        let manifest = input_list(&checkpoint.stage)?;
+        let verdict = opened.check_readable(position, checkpoint, &manifest);
         let mut asked = crate::blockchain::evm::call(
             "voidClaim",
-            &abi_encode(&checkpoint_fault_token(
-                &claim, position, checkpoint, &path, None,
+            &abi_encode(&shown_fault_token(
+                &claim,
+                &Shown::UnreadableInputs {
+                    stage: position,
+                    checkpoint,
+                    path: &path,
+                    input_manifest: &manifest,
+                },
             )?),
         );
         asked["checkpoint"] = serde_json::json!(position);
         asked["stage"] = serde_json::json!(checkpoint.stage);
         asked["input"] = serde_json::Value::Null;
-        asked["expected"] = if approved {
-            serde_json::json!({ "revert": "NoFault" })
-        } else {
-            serde_json::json!({ "void": "UnapprovedProgram" })
-        };
-        audit.calls.push(asked);
-        let Some(program) = pins.program(&checkpoint.program_commitment) else {
-            audit.faults.push(AuditFault {
-                call: audit.calls.len() - 1,
+        asked["expected"] = expected(&verdict);
+        match verdict {
+            Ok(None) => audit.input_lists_read += 1,
+            Ok(Some(fault)) => audit.faults.push(AuditFault {
+                call: audit.calls.len(),
                 checkpoint: position,
                 stage: checkpoint.stage.clone(),
                 input: None,
-                fault: String::from("UnapprovedProgram"),
-            });
-            // What an unapproved program takes from earlier stages is not
-            // defined, so its inputs are not asked about.
-            continue;
-        };
-        audit.programs_approved += 1;
-        // Every input of the program: the ones taken from an earlier stage,
-        // the ones bound to fixed data, and the ones the run gives.
-        let held: std::collections::BTreeSet<&str> = program
-            .piped_inputs
-            .iter()
-            .map(|input| input.name.as_str())
-            .chain(
-                program
-                    .pinned_inputs
-                    .iter()
-                    .map(|input| input.name.as_str()),
-            )
-            .chain(program.run_inputs.iter().map(String::as_str))
-            .collect();
-        if held.is_empty() {
-            continue;
+                fault: fault.name().to_string(),
+            }),
+            Err(_) => {}
         }
-        let manifest_path = dir
-            .join(stage_dir_name(&checkpoint.stage)?)
-            .join(INPUT_MANIFEST_JSON);
-        let manifest = fs::read(&manifest_path).with_context(|| {
-            format!(
-                "failed to read {}: audit the directory `iwebs claim fetch` wrote",
-                manifest_path.display()
-            )
-        })?;
-        for input in held {
-            let producer = checkpoint.input_sources.get(input).and_then(|producer| {
-                let listed = list.checkpoints.get(*producer as usize)?;
-                Some((*producer as usize, listed))
-            });
-            let verdict = opened.check_link(
-                pins,
-                position,
-                checkpoint,
-                &manifest,
-                input,
-                producer.map(|(_, listed)| listed),
-            );
-            let producer_opening = producer
-                .map(|(producer, listed)| {
-                    procedure_definition::checkpoint_opening(&hashes, producer)
-                        .map(|path| (listed, path))
-                })
-                .transpose()?;
+        audit.calls.push(asked);
+    }
+
+    // Each record is read from the check the result stage read.
+    let stated = submission
+        .availability
+        .iter()
+        .flat_map(|blob| &blob.contents.records)
+        .find(|stated| stated.checkpoints_root == submission.checkpoints_root);
+    if let (Some(stated), Some(result)) = (stated, list.checkpoints.last()) {
+        let last = list.checkpoints.len() - 1;
+        let result_path = procedure_definition::checkpoint_opening(&hashes, last)?;
+        let manifest = input_list(&result.stage)?;
+        for (input, position) in &stated.result_inputs {
+            // The records were read from the list, so the checkpoint they
+            // name is one of it.
+            let producer = list
+                .checkpoints
+                .get(*position as usize)
+                .with_context(|| format!("the claim's records name checkpoint {position}"))?;
+            let producer_path =
+                procedure_definition::checkpoint_opening(&hashes, *position as usize)?;
+            let verdict = opened.check_read_check(stated, result, &manifest, input, producer);
             let mut asked = crate::blockchain::evm::call(
                 "voidClaim",
-                &abi_encode(&checkpoint_fault_token(
+                &abi_encode(&shown_fault_token(
                     &claim,
-                    position,
-                    checkpoint,
-                    &path,
-                    Some(&InputQuestion {
-                        input,
+                    &Shown::NotTheReadCheck {
+                        stated,
+                        result,
+                        path: &result_path,
                         input_manifest: &manifest,
-                        producer: producer_opening
-                            .as_ref()
-                            .map(|(listed, path)| (*listed, path.as_slice())),
-                        posted: &posted,
-                    }),
+                        input,
+                        producer,
+                        producer_path: &producer_path,
+                    },
                 )?),
             );
-            asked["checkpoint"] = serde_json::json!(position);
-            asked["stage"] = serde_json::json!(checkpoint.stage);
+            asked["checkpoint"] = serde_json::json!(last);
+            asked["stage"] = serde_json::json!(result.stage);
             asked["input"] = serde_json::json!(input);
-            asked["expected"] = match &verdict {
-                Ok(LinkCheck::Linked) => {
-                    audit.inputs_linked += 1;
-                    serde_json::json!({ "revert": "NoFault" })
-                }
-                Ok(LinkCheck::Void(fault)) => {
-                    audit.faults.push(AuditFault {
-                        call: audit.calls.len(),
-                        checkpoint: position,
-                        stage: checkpoint.stage.clone(),
-                        input: Some(input.to_string()),
-                        fault: fault.name().to_string(),
-                    });
-                    serde_json::json!({ "void": fault.name() })
-                }
-                Err(refusal) => serde_json::json!({ "revert": refusal.name() }),
-            };
+            asked["expected"] = expected(&verdict);
+            match verdict {
+                Ok(None) => audit.records_held += 1,
+                Ok(Some(fault)) => audit.faults.push(AuditFault {
+                    call: audit.calls.len(),
+                    checkpoint: last as u32,
+                    stage: result.stage.clone(),
+                    input: Some(input.clone()),
+                    fault: fault.name().to_string(),
+                }),
+                Err(_) => {}
+            }
             audit.calls.push(asked);
         }
+    }
+
+    // Raster's proof of how the claim is wired, when one was made.
+    if let Some(path) = &options.wiring_proof_path {
+        let proof = crate::blockchain::evm::sealed_wiring_proof(path)?;
+        let voids = blockchain_rules::checks::wiring_proof_is_of(
+            &procedure.structure_digest,
+            &procedure.inputs,
+            &submission,
+            &proof.decoded,
+        );
+        let (checkpoint, input) = match &proof.decoded.fault {
+            PipelineFaultKind::Identity { stage } => (*stage, None),
+            PipelineFaultKind::Input { stage, parameter } => (*stage, Some(parameter.clone())),
+            PipelineFaultKind::Layout { .. } | PipelineFaultKind::Result => (0, None),
+        };
+        let stage = list
+            .checkpoints
+            .get(checkpoint as usize)
+            .map(|checkpoint| checkpoint.stage.clone())
+            .unwrap_or_default();
+        let mut asked = crate::blockchain::evm::call(
+            "voidClaim",
+            &abi_encode(&shown_fault_token(
+                &claim,
+                &Shown::Wiring {
+                    journal: &proof.journal,
+                    seal: &proof.seal,
+                },
+            )?),
+        );
+        asked["checkpoint"] = serde_json::json!(checkpoint);
+        asked["stage"] = serde_json::json!(stage);
+        asked["input"] = serde_json::json!(input);
+        asked["proves"] = serde_json::json!(proof.decoded.fault.to_string());
+        asked["expected"] = if voids {
+            audit.faults.push(AuditFault {
+                call: audit.calls.len(),
+                checkpoint,
+                stage,
+                input,
+                fault: blockchain_rules::checks::ClaimFault::Wiring
+                    .name()
+                    .to_string(),
+            });
+            serde_json::json!({ "void": "Wiring" })
+        } else {
+            serde_json::json!({ "revert": "AnotherClaim" })
+        };
+        audit.calls.push(asked);
     }
     Ok(audit)
 }

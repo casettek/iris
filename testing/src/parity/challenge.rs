@@ -224,31 +224,24 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
 
         // The lies no replay shows: a checkpoint that names a program outside
         // the approved set, one whose input is not its producer's output, one
-        // that names other fixed data than the procedure pins, and one
-        // that names a run input the claim did not post. A contract takes
-        // each claim, since nothing at arrival reads that checkpoint. A challenger who reads the claim back finds the
-        // fault by auditing it, with nothing run, at the checkpoint that
-        // lies.
+        // that names other fixed data than the import's, and one that names
+        // a run input the claim did not post. A contract takes each claim,
+        // since nothing at arrival reads that checkpoint, and none of them
+        // is a fault a contract judges itself. Each is a claim wired
+        // otherwise than the pipeline: Raster's checks find it at the
+        // checkpoint that lies, with nothing run, and a proof of them voids
+        // the claim.
         let layer = blockchain_host::posting::open_layer(None)?;
         let procedure = blockchain_host::claim_check::spec_procedure(&specification, None)?;
-        for (fault, out, expected) in [
-            (
-                crate::lies::CorruptFault::Program,
-                "corrupted-program",
-                "UnapprovedProgram",
-            ),
-            (
-                crate::lies::CorruptFault::Input(None),
-                "corrupted-input",
-                "NotAnEarlierOutput",
-            ),
+        for (fault, out) in [
+            (crate::lies::CorruptFault::Program, "corrupted-program"),
+            (crate::lies::CorruptFault::Input(None), "corrupted-input"),
             // An input the program is given from fixed data, here the
             // model's tokenizer: the stage checks it as it runs, but a
             // challenger has no such bytes to run the stage on.
             (
                 crate::lies::CorruptFault::Input(Some(String::from("tokenizer"))),
                 "corrupted-pinned",
-                "NotAPinnedValue",
             ),
             // An input the run gives, here the range's token marks: the
             // claim posted its real marks, and this checkpoint names others,
@@ -256,7 +249,6 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
             (
                 crate::lies::CorruptFault::Input(Some(String::from("marks"))),
                 "corrupted-posted",
-                "NotAPostedValue",
             ),
         ] {
             let lie = crate::lies::corrupt_claim(crate::lies::CorruptClaimOptions {
@@ -305,21 +297,19 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
                     submission_path: fetched.submission_path.clone(),
                     specification_path: specification.to_path_buf(),
                     pins_path: None,
+                    wiring_proof_path: None,
                 })?;
-            let found = audit
-                .faults
-                .first()
-                .with_context(|| format!("`{out}`: an audit of the lying claim found no fault"))?;
+            // Every input list can be read and every record is read from its
+            // check: what a contract judges itself finds nothing.
             ensure!(
-                found.checkpoint as usize == lie.checkpoint_index && found.fault == expected,
-                "`{out}`: an audit found {} at checkpoint {}, and the lie is {expected} at {}",
-                found.fault,
-                found.checkpoint,
-                lie.checkpoint_index
+                audit.faults.is_empty(),
+                "`{out}`: an audit found {} at checkpoint {}, and the lie is of the wiring",
+                audit.faults[0].fault,
+                audit.faults[0].checkpoint
             );
-            // Raster's checks find the same checkpoint, from the pipeline's
+            // Raster's checks find the checkpoint, from the pipeline's
             // structure alone. The challenger's build reports them before it
-            // refuses to run a claim that an audit voids.
+            // refuses to run a claim that is wired wrongly.
             let challenge_dir = scenario.dir.join(format!("{out}-challenge"));
             fs::create_dir_all(&challenge_dir)?;
             let log = challenge_dir.join("challenge.log");
@@ -957,6 +947,10 @@ fn contract_challenge(
     )?;
     claim.checkpoint_count = lying.checkpoints.len() as u32;
     claim.checkpoints_root = procedure_definition::checkpoints_root(&checkpoint_hashes(lying)?)?;
+    if let Some(last) = lying.checkpoints.last() {
+        claim.raster.result_payload = last.output_sha256.clone();
+        claim.raster.result_structural = last.output_commitment.clone();
+    }
     let claim_path = dir.join(CLAIM_SUBMISSION_JSON);
     let procedure = blockchain_host::claim_check::spec_procedure(specification, None)?;
     let layer = blockchain_host::posting::open_layer(None)?;
@@ -1109,13 +1103,14 @@ fn contract_challenge(
         submission_path: fetched.submission_path.clone(),
         specification_path: specification.to_path_buf(),
         pins_path: None,
+        wiring_proof_path: None,
     })?;
     ensure!(
-        audit.faults.is_empty() && audit.programs_approved == lying.checkpoints.len(),
+        audit.faults.is_empty() && audit.input_lists_read == lying.checkpoints.len(),
         "`{name}`: an audit of a claim that lies only about an output found {} fault(s)",
         audit.faults.len()
     );
-    outcome["audited_inputs"] = json!(audit.inputs_linked);
+    outcome["audited_records"] = json!(audit.records_held);
     outcome["read_back_from_the_layer"] = json!(true);
     if challenge_as_posted {
         // And a challenge built from that directory alone, with nothing of
@@ -1302,6 +1297,7 @@ fn posted_lies(
                 submission_path: fetched.submission_path.clone(),
                 specification_path: specification.to_path_buf(),
                 pins_path: None,
+                wiring_proof_path: None,
             })?;
         ensure!(
             audit.faults.is_empty(),

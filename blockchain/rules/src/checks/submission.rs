@@ -1,7 +1,9 @@
 //! What a claimer submits, and the checks a contract makes when it arrives:
 //! the claim is of the procedure's procedure kind, states the statement the
 //! contract recomputes, a valid record, the source and result the
-//! procedure requires, and the records its own checkpoints commit to.
+//! procedure requires, and the records its own checkpoints commit to. And
+//! what Raster's header of the claim is: a contract makes it from the
+//! procedure and from what the claim posted.
 
 use std::path::Path;
 
@@ -15,13 +17,17 @@ use crate::availability::{BlobContents, PostedBlob};
 use procedure_definition::checkpoint::checkpoints_root;
 use procedure_definition::inference::InferenceResult;
 use procedure_definition::procedure_kind::ProcedureKind;
+use raster_core::pipeline_structure::commitment::{
+    InputRef, PipelineClaim, PipelineCommitment, ResultRef, COMMITMENT_VERSION,
+};
+use raster_core::pipeline_structure::tree;
 
 use super::*;
 
 /// Written beside a claim's `claim_bundle.json`.
 pub const CLAIM_SUBMISSION_JSON: &str = "claim_submission.json";
 
-pub const CLAIM_SUBMISSION_VERSION: u32 = 8;
+pub const CLAIM_SUBMISSION_VERSION: u32 = 9;
 
 /// The three values of a claim record, as submitted: see `ClaimRecord` in the
 /// `sequence-check` stage.
@@ -122,9 +128,80 @@ pub fn source_record_id(record: &source_phase::SourceRecord) -> String {
     })
 }
 
+/// One run input of a claim, by its name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HeaderInput {
+    pub name: String,
+    /// The commitment of each value the run gave the input, in order. Empty
+    /// for an input the procedure registers: an import gives that one, and
+    /// the procedure says what it holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+}
+
+/// What a claim states towards Raster's header of it: every run input by
+/// name, with the values of the run's own, and the result stage with its
+/// outputs.
+///
+/// The header itself is made from these, the procedure and the claim's
+/// checkpoints ([`ClaimSubmission::header`]): the structure and the inputs an
+/// import gives are the procedure's, and a run's own input is the values the
+/// claim posted. So a claim cannot state a header of another structure, of
+/// other model data, or over a value it did not post. Its hash is Raster's
+/// claim digest, which a proof of Raster's check program names.
+///
+/// No pipeline here has a count a stage decides, so the header's list of
+/// those is empty.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RasterHeader {
+    /// In ascending order of their names' bytes, as the header encodes them.
+    pub inputs: Vec<HeaderInput>,
+    /// The position of the result stage.
+    pub result_stage: u32,
+    /// The SHA-256 of the result stage's output.
+    pub result_payload: String,
+    /// The result stage's output commitment.
+    pub result_structural: String,
+}
+
+impl RasterHeader {
+    /// What a claim states of the claim Raster makes of a run: every input
+    /// with its values, the import's too. [`Self::leave_to`] takes those out
+    /// once the procedure is known.
+    pub fn of(claim: &PipelineClaim) -> Self {
+        let result = &claim.header.result;
+        Self {
+            inputs: claim
+                .inputs
+                .iter()
+                .map(|(name, values)| HeaderInput {
+                    name: name.clone(),
+                    values: values.iter().map(hex::encode).collect(),
+                })
+                .collect(),
+            result_stage: result.stage,
+            result_payload: hex::encode(&result.payload),
+            result_structural: hex::encode(&result.structural),
+        }
+    }
+
+    /// Leave the inputs a procedure registers to the procedure: a claim
+    /// names them and states no value of them.
+    pub fn leave_to(&mut self, registered: &[PinnedInput]) {
+        for input in &mut self.inputs {
+            if registered.iter().any(|pinned| pinned.name == input.name) {
+                input.values.clear();
+            }
+        }
+    }
+}
+
 /// What a claimer submits: the input it ran, what each inference claims, the
-/// procedure kind's own result, and the commitment to its checkpoints, which a
-/// contract stores without reading.
+/// procedure kind's own result, the commitment to its checkpoints, which a
+/// contract stores without reading, and the rest of Raster's header over
+/// them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClaimSubmission {
     pub version: u32,
@@ -172,6 +249,8 @@ pub struct ClaimSubmission {
     /// ([`procedure_definition::checkpoint::checkpoints_root`]). One checkpoint opens
     /// against it with a path.
     pub checkpoints_root: String,
+    /// The rest of Raster's claim header.
+    pub raster: RasterHeader,
     /// What the claimer posted to the data-availability layer: its run's
     /// inputs and its checkpoint list with every checkpoint and input
     /// manifest, each blob with its availability proof. Empty until posted;
@@ -189,6 +268,94 @@ impl ClaimSubmission {
             .iter()
             .flat_map(|blob| blob.contents.run_inputs.iter().cloned())
             .collect()
+    }
+
+    /// Raster's header of the claim, as a contract makes it: of the
+    /// procedure's structure, with each input the procedure registers as
+    /// the procedure states it, and each other input over the values the
+    /// claim gives for it, every one of which the claim posted. `posted` is
+    /// the commitment of every run input its blobs hold
+    /// ([`Self::posted_run_inputs`], once they are posted).
+    pub fn header(
+        &self,
+        structure_digest: &str,
+        registered: &[PinnedInput],
+        posted: &[String],
+    ) -> std::result::Result<PipelineCommitment, SubmissionRejection> {
+        let malformed = SubmissionRejection::MalformedHeader;
+        let raster = &self.raster;
+        let ordered = raster
+            .inputs
+            .windows(2)
+            .all(|pair| pair[0].name.as_bytes() < pair[1].name.as_bytes());
+        if !ordered {
+            return Err(malformed);
+        }
+        let mut inputs = std::collections::BTreeMap::new();
+        for input in &raster.inputs {
+            let stated = match registered.iter().find(|pinned| pinned.name == input.name) {
+                Some(pinned) => {
+                    if !input.values.is_empty() {
+                        return Err(malformed);
+                    }
+                    InputRef {
+                        len: pinned.len,
+                        root: parse_id(&pinned.root).ok_or(malformed.clone())?,
+                    }
+                }
+                None => {
+                    let mut leaves = Vec::with_capacity(input.values.len());
+                    for value in &input.values {
+                        if !posted.contains(value) {
+                            return Err(SubmissionRejection::InputNotPosted {
+                                input: input.name.clone(),
+                            });
+                        }
+                        leaves.push(tree::input_leaf(&parse_id(value).ok_or(malformed.clone())?));
+                    }
+                    InputRef {
+                        len: u32::try_from(leaves.len()).map_err(|_| malformed.clone())?,
+                        root: tree::root(&leaves),
+                    }
+                }
+            };
+            inputs.insert(input.name.clone(), stated);
+        }
+        if let Some(missing) = registered
+            .iter()
+            .find(|pinned| !inputs.contains_key(&pinned.name))
+        {
+            return Err(SubmissionRejection::MissingPinnedInput {
+                input: missing.name.clone(),
+            });
+        }
+        Ok(PipelineCommitment {
+            version: COMMITMENT_VERSION,
+            structure_digest: parse_id(structure_digest).ok_or(malformed.clone())?,
+            inputs,
+            repeat_counts: Vec::new(),
+            result: ResultRef {
+                stage: raster.result_stage,
+                payload: parse_id(&raster.result_payload)
+                    .ok_or(malformed.clone())?
+                    .to_vec(),
+                structural: parse_id(&raster.result_structural)
+                    .ok_or(malformed.clone())?
+                    .to_vec(),
+            },
+            stage_count: self.checkpoint_count,
+            checkpoints_root: parse_id(&self.checkpoints_root).ok_or(malformed)?,
+        })
+    }
+
+    /// Raster's claim digest: the SHA-256 of the header's encoding.
+    pub fn claim_digest(
+        &self,
+        structure_digest: &str,
+        registered: &[PinnedInput],
+        posted: &[String],
+    ) -> std::result::Result<[u8; 32], SubmissionRejection> {
+        Ok(self.header(structure_digest, registered, posted)?.digest())
     }
 }
 
@@ -275,6 +442,14 @@ pub enum SubmissionRejection {
     NotACheck { inference: usize },
     /// The record in an inference's check is not the one submitted.
     AnotherStatedRecord { inference: usize },
+    /// What the claim states towards Raster's header makes none: a field is
+    /// not a hash, its inputs are not in order, each once, or it gives
+    /// values for an input the procedure registers.
+    MalformedHeader,
+    /// The claim does not name an input the procedure registers.
+    MissingPinnedInput { input: String },
+    /// A value the claim gives for a run input is none it posted.
+    InputNotPosted { input: String },
 }
 
 impl std::fmt::Display for SubmissionRejection {
@@ -406,6 +581,20 @@ impl std::fmt::Display for SubmissionRejection {
                 f,
                 "inference {inference}'s check committed another record than the one submitted"
             ),
+            Self::MalformedHeader => write!(
+                f,
+                "what the claim states towards Raster's header makes none: a field is not a \
+                 hash, its inputs are not in order, or it gives values for an input the \
+                 procedure registers"
+            ),
+            Self::MissingPinnedInput { input } => write!(
+                f,
+                "the claim does not name `{input}`, which the procedure registers"
+            ),
+            Self::InputNotPosted { input } => write!(
+                f,
+                "a value the claim gives for `{input}` is none of the run inputs it posted"
+            ),
         }
     }
 }
@@ -433,8 +622,10 @@ pub const RECORD_STAGE: &str = "sequence-check";
 impl ClaimSubmission {
     /// What a claimer submits for a finished run: each inference's last
     /// check's record and text with the result stage's code, what a consensus
-    /// states of them, the source record when the run has one, and the
-    /// commitment to the checkpoint list in the run directory.
+    /// states of them, the source record when the run has one, the
+    /// commitment to the checkpoint list in the run directory, and what
+    /// Raster's claim of the run states of its inputs and its result.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_run(
         procedure_kind: ProcedureKind,
         procedure: String,
@@ -443,11 +634,20 @@ impl ClaimSubmission {
         source: Option<&source_phase::SourceRecord>,
         relays: Vec<source_phase::SourceRecord>,
         pipeline_dir: &Path,
+        raster: &PipelineClaim,
     ) -> Result<Self> {
         let first = results.first().context("a claim holds an inference")?;
         let checkpoints = procedure_definition::checkpoint::read_checkpoint_hashes(
             &pipeline_dir.join(procedure_definition::checkpoint::CHECKPOINTS_TXT),
         )?;
+        let root = checkpoints_root(&checkpoints)?;
+        anyhow::ensure!(
+            raster.header.stage_count as usize == checkpoints.len()
+                && hex::encode(raster.header.checkpoints_root) == root
+                && raster.header.repeat_counts.is_empty(),
+            "the claim Raster makes of the run is not over the checkpoints in {}",
+            pipeline_dir.display()
+        );
         Ok(Self {
             version: CLAIM_SUBMISSION_VERSION,
             procedure_kind,
@@ -474,7 +674,8 @@ impl ClaimSubmission {
                 .collect(),
             consensus,
             checkpoint_count: checkpoints.len() as u32,
-            checkpoints_root: checkpoints_root(&checkpoints)?,
+            checkpoints_root: root,
+            raster: RasterHeader::of(raster),
             availability: Vec::new(),
         })
     }
@@ -634,6 +835,25 @@ pub fn check_submission(
     Ok(())
 }
 
+/// The check a contract makes on submission of what the claim states towards
+/// Raster's header: it makes one ([`ClaimSubmission::header`]).
+///
+/// Raster's check program holds a claim to the structure its own header
+/// names and to the inputs its own header states, and judges neither. A
+/// contract takes both from the procedure and from what the claim posted, so
+/// a proof of that program is about the procedure's pipeline, run on the
+/// import's data and on values a challenger also holds.
+pub fn check_header(
+    structure_digest: &str,
+    registered: &[PinnedInput],
+    submission: &ClaimSubmission,
+    posted: &[String],
+) -> std::result::Result<(), SubmissionRejection> {
+    submission
+        .header(structure_digest, registered, posted)
+        .map(|_| ())
+}
+
 /// The checks a contract makes on submission of where the prompt came from
 /// and how the output was read.
 ///
@@ -777,7 +997,8 @@ pub fn check_origin(
 /// for a challenger to show. The record is held to the check and not only to
 /// the result stage after it, so the verdict a contract accepts rests on the
 /// stage that scored the output. That the result stage read that check's
-/// output and no other value is the link comparison's to hold.
+/// output and no other value is held after the claim arrives
+/// ([`CheckpointHashes::check_read_check`]).
 pub fn check_stated_records(
     pins: &ProgramPins,
     submission: &ClaimSubmission,

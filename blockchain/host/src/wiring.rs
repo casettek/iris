@@ -17,7 +17,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, ensure, Context, Result};
-use procedure_definition::pipeline_manifest::PipelineManifest;
+use blockchain_rules::checks::ClaimSubmission;
+use blockchain_rules::registry::Procedure;
+use procedure_definition::pipeline_manifest::{self, PipelineManifest};
 use procedure_definition::CheckpointList;
 use raster_core::authorization::{AuthorizationJournal, ManifestedInputs};
 use raster_core::pipeline_structure::challenge::{
@@ -99,17 +101,87 @@ pub struct Proven {
 }
 
 impl Wiring {
-    /// `run_manifest` is the pipeline prepared from the claim's posted
-    /// inputs, with its inputs file: the structure, and the value of every
-    /// run input. `claim_dir` holds each stage's input list as the claim
-    /// posted it.
-    pub fn read(run_manifest: &Path, list: &CheckpointList, claim_dir: &Path) -> Result<Self> {
+    /// The claim as a contract holds it, with every leaf its header commits
+    /// to.
+    ///
+    /// The header is the one a contract makes of the submission: of the
+    /// procedure's structure and registered inputs, and over the values the
+    /// claim posted. `run_manifest` is the pipeline prepared here for the
+    /// same procedure, with its inputs file: it gives the structure itself
+    /// and the values of the inputs an import gives. `claim_dir` holds each
+    /// stage's input list as the claim posted it.
+    pub fn read(
+        run_manifest: &Path,
+        submission: &ClaimSubmission,
+        procedure: &Procedure,
+        list: &CheckpointList,
+        claim_dir: &Path,
+    ) -> Result<Self> {
         let text = fs::read_to_string(run_manifest)
             .with_context(|| format!("failed to read {}", run_manifest.display()))?;
         let structure = PipelineManifest::parse(&text)
             .with_context(|| format!("failed to read the pipeline of {}", run_manifest.display()))?
             .locked_structure(run_manifest.parent().unwrap_or(Path::new(".")))?;
-        let claim = crate::challenge::raster_claim(run_manifest, list)?;
+        ensure!(
+            hex::encode(structure.digest()) == procedure.structure_digest,
+            "the pipeline prepared at {} is of structure {}, and the procedure's is {}",
+            run_manifest.display(),
+            hex::encode(structure.digest()),
+            procedure.structure_digest
+        );
+        let header = submission
+            .header(
+                &procedure.structure_digest,
+                &procedure.inputs,
+                &submission.posted_run_inputs(),
+            )
+            .map_err(|rejection| anyhow!("a contract makes no header of the claim: {rejection}"))?;
+        // The leaves: a run's own input as the claim states it, and an
+        // import's from the import here.
+        let own = pipeline_manifest::read_inputs(run_manifest)?;
+        let mut inputs = std::collections::BTreeMap::new();
+        for stated in &submission.raster.inputs {
+            let registered = procedure
+                .inputs
+                .iter()
+                .any(|pinned| pinned.name == stated.name);
+            let values: Vec<String> = if registered {
+                own.get(&stated.name)
+                    .with_context(|| {
+                        format!(
+                            "the pipeline prepared here gives no `{}`, which the procedure \
+                             registers",
+                            stated.name
+                        )
+                    })?
+                    .iter()
+                    .map(|value| value.commitment.clone())
+                    .collect()
+            } else {
+                stated.values.clone()
+            };
+            let values = values
+                .iter()
+                .map(|value| {
+                    procedure_definition::encoding::parse_hash(value)
+                        .with_context(|| format!("`{value}` is no 32-byte commitment"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            inputs.insert(stated.name.clone(), values);
+        }
+        let checkpoints = list
+            .checkpoints
+            .iter()
+            .map(procedure_definition::checkpoint::raster_checkpoint)
+            .collect::<Result<Vec<_>>>()?;
+        let claim = PipelineClaim {
+            header,
+            checkpoints,
+            inputs,
+        };
+        claim.leaves_match_header().map_err(|why| {
+            anyhow!("the claim's files are not what its header commits to: {why}")
+        })?;
         let header = postcard::to_allocvec(&claim.header).context("failed to encode the header")?;
         Ok(Self {
             claim,

@@ -751,7 +751,7 @@ fn run_case(
         );
     }
     ensure!(
-        contract.lines.len() == 9,
+        contract.lines.len() == 11,
         "the contract checks did not reach the Raster run"
     );
     comparison["contract_checks"] = json!(contract.lines.len());

@@ -1,14 +1,21 @@
 //! A claim's checkpoint list, and what a contract reads from it with no
-//! replay: whether a stage names an approved program, and whether each of
-//! its inputs is an earlier stage's output, a pinned commitment or a value
-//! the claim posted. A claim that fails one of these is void on the spot.
+//! replay.
+//!
+//! How a claim's stages are wired is Raster's to judge: its checks hold each
+//! checkpoint to the pipeline's structure, and a proof of its check program
+//! voids a claim that fails one ([`wiring_proof_is_of`]). Two things a
+//! contract judges itself after a claim arrives, because Raster's proof
+//! cannot: that a stage's input list can be read, and that the check a
+//! claim's record is read from is the one its result stage read.
 
 use std::collections::BTreeMap;
 
 use ::common_identity::context::parse_id;
+use raster_core::pipeline_structure::challenge::PipelineFaultJournal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::availability::StatedRecords;
 use procedure_definition::checkpoint::{
     checkpoint_hash, checkpoints_root, Checkpoint, CheckpointList,
 };
@@ -46,21 +53,23 @@ pub enum ChallengeRefusal {
         committed: String,
         presented: String,
     },
-    /// The stage names a program outside the approved set, so its inputs are
-    /// not defined here. That is its own challenge, and it voids the claim.
-    UnapprovedStage {
-        stage: u32,
-    },
-    /// The input is not one the procedure lists for the stage's program.
+    /// The input list holds no such input. Whether the stage takes it is
+    /// Raster's to judge.
     NotAnInput {
         stage: u32,
         input: String,
     },
-    /// The checkpoint names a producer for the input and none was presented.
-    ProducerNotPresented {
+    /// The stage is not the claim's last, which is the one a record is read
+    /// through.
+    NotTheResultStage {
         stage: u32,
-        producer: u32,
     },
+    /// The claim's records name no check for the input.
+    NoStatedCheck {
+        input: String,
+    },
+    /// The records presented are not the ones the claim stated.
+    NotTheStatedRecords,
 }
 
 impl ChallengeRefusal {
@@ -75,9 +84,10 @@ impl ChallengeRefusal {
             | Self::UnknownStage { .. }
             | Self::NotTheCheckpoint { .. } => "NotTheCheckpoint",
             Self::NotTheInputManifest { .. } => "NotTheInputManifest",
-            Self::UnapprovedStage { .. } => "UnapprovedStage",
             Self::NotAnInput { .. } => "NotAnInput",
-            Self::ProducerNotPresented { .. } => "ProducerNotPresented",
+            Self::NotTheResultStage { .. } => "NotTheResultStage",
+            Self::NoStatedCheck { .. } => "NoStatedCheck",
+            Self::NotTheStatedRecords => "NotTheStatedRecords",
         }
     }
 }
@@ -115,20 +125,19 @@ impl std::fmt::Display for ChallengeRefusal {
                 "the input list presented for stage {stage} hashes to {presented}, its \
                  checkpoint commits to {committed}"
             ),
-            Self::UnapprovedStage { stage } => write!(
+            Self::NotAnInput { stage, input } => {
+                write!(f, "the input list of stage {stage} holds no `{input}`")
+            }
+            Self::NotTheResultStage { stage } => write!(
                 f,
-                "stage {stage} names a program outside the approved set, so it has no inputs \
-                 to check"
+                "stage {stage} is not the claim's last, and a record is read through that one"
             ),
-            Self::NotAnInput { stage, input } => write!(
-                f,
-                "`{input}` is not an input the procedure lists for stage {stage}'s program"
-            ),
-            Self::ProducerNotPresented { stage, producer } => write!(
-                f,
-                "stage {stage}'s checkpoint names checkpoint {producer} as a producer, and it \
-                 was not presented"
-            ),
+            Self::NoStatedCheck { input } => {
+                write!(f, "the claim's records name no check for `{input}`")
+            }
+            Self::NotTheStatedRecords => {
+                write!(f, "the records presented are not the ones the claim stated")
+            }
         }
     }
 }
@@ -139,115 +148,80 @@ pub enum StageAdmission {
     /// The stage names an approved program: the challenge is an ordinary
     /// disputed one, and a defender must answer it within the fault-proof period.
     Disputed { program_commitment: String },
-    /// The stage names a program outside the approved set, or none: the claim
-    /// is void with no replay.
+    /// The stage names a program outside the approved set, or none. A replay
+    /// of it disputes nothing: Raster's check program proves the claim wired
+    /// wrongly, and that proof voids it.
     UnapprovedProgram { program_commitment: String },
 }
 
-/// Whether a stage's input is from where the procedure says it comes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LinkCheck {
-    /// The input is an earlier checkpoint's output, a pinned value, or a
-    /// value the claim posted.
-    Linked,
-    /// It is not: the claim is void with no replay.
-    Void(LinkFault),
+/// Why a claim is void with no replay: `IwebsClaims.ClaimFault`, one of
+/// [`CLAIM_FAULTS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimFault {
+    /// A proof of Raster's check program states a fault of the claim: a
+    /// stage ran another program, loaded an input from somewhere other than
+    /// the structure says, the stage list is not the pipeline's, or the
+    /// result is not the result stage's output.
+    Wiring,
+    /// A stage's committed input list cannot be read one way only. Raster's
+    /// proofs begin from reading it, so no proof can be made of such a stage.
+    UnreadableInputs,
+    /// The check the claim's records name for an input of its result stage
+    /// is not the stage whose output the result stage loaded.
+    NotTheReadCheck,
 }
 
-/// Why a stage's input is not linked to the claim's earlier checkpoints.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LinkFault {
-    /// The stage's committed input list cannot be read one way only: it is
-    /// not the canonical encoding of what it holds.
-    UnreadableInputList,
-    /// The input list has no such input.
-    InputMissing,
-    /// The input is not an empty value and the checkpoint names no producer
-    /// for it: a value from outside the claim.
-    NoProducer { loaded: String },
-    /// The checkpoint names itself or a later checkpoint as the producer.
-    ProducerNotEarlier { producer: u32 },
-    /// The producer is not a stage program that may produce this input.
-    ProducerOfWrongKind {
-        producer: u32,
-        program_commitment: String,
-    },
-    /// The input the stage loaded is not what the producer committed.
-    NotTheProducersOutput {
-        producer: u32,
-        loaded: String,
-        produced: String,
-    },
-    /// The input is one the program is given from fixed data, and the stage
-    /// loaded a commitment the procedure does not pin for it.
-    NotAPinnedValue { loaded: String },
-    /// The input is one the run gives the program, and the stage loaded a
-    /// commitment that is none of the run inputs the claim posted.
-    NotAPostedValue { loaded: String },
-}
-
-impl LinkFault {
-    /// The fault a contract records for the claim: `IwebsClaims.ClaimFault`,
-    /// one of [`CLAIM_FAULTS`]. A contract keeps one fault for each place an
-    /// input may come from, and one for a list it cannot read. The variants
-    /// here say more, for whoever reads the audit.
+impl ClaimFault {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::UnreadableInputList | Self::InputMissing => "UnreadableInputs",
-            Self::NoProducer { .. }
-            | Self::ProducerNotEarlier { .. }
-            | Self::ProducerOfWrongKind { .. }
-            | Self::NotTheProducersOutput { .. } => "NotAnEarlierOutput",
-            Self::NotAPinnedValue { .. } => "NotAPinnedValue",
-            Self::NotAPostedValue { .. } => "NotAPostedValue",
+            Self::Wiring => "Wiring",
+            Self::UnreadableInputs => "UnreadableInputs",
+            Self::NotTheReadCheck => "NotTheReadCheck",
         }
     }
 }
 
-impl std::fmt::Display for LinkFault {
+impl std::fmt::Display for ClaimFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::UnreadableInputList => write!(
+            Self::Wiring => write!(f, "Raster's check program proves a fault of its wiring"),
+            Self::UnreadableInputs => write!(
                 f,
-                "the input list the checkpoint commits to is not in its canonical form"
+                "the input list the checkpoint commits to is not in the form a list has"
             ),
-            Self::InputMissing => write!(f, "the input list does not hold the input"),
-            Self::NoProducer { loaded } => write!(
+            Self::NotTheReadCheck => write!(
                 f,
-                "it loaded {loaded}, which is not an empty value, and the checkpoint names no \
-                 earlier stage that produced it"
-            ),
-            Self::ProducerNotEarlier { producer } => write!(
-                f,
-                "the checkpoint names checkpoint {producer} as its producer, which is not an \
-                 earlier one"
-            ),
-            Self::ProducerOfWrongKind {
-                producer,
-                program_commitment,
-            } => write!(
-                f,
-                "checkpoint {producer} ran program {program_commitment}, which may not produce \
-                 this input"
-            ),
-            Self::NotTheProducersOutput {
-                producer,
-                loaded,
-                produced,
-            } => write!(
-                f,
-                "it loaded {loaded}, but checkpoint {producer} produced {produced}"
-            ),
-            Self::NotAPinnedValue { loaded } => write!(
-                f,
-                "it loaded {loaded}, which is no commitment the procedure pins for it"
-            ),
-            Self::NotAPostedValue { loaded } => write!(
-                f,
-                "it loaded {loaded}, which is none of the run inputs the claim posted"
+                "the check its records name is not the stage whose output its result stage \
+                 loaded"
             ),
         }
     }
+}
+
+/// `IwebsClaims.ClaimFault` in the contract's order: the number the contract
+/// holds for a void claim names the fault at that place. The first is no
+/// fault, and the rest are what [`ClaimFault::name`] gives.
+pub const CLAIM_FAULTS: [&str; 4] = ["None", "Wiring", "UnreadableInputs", "NotTheReadCheck"];
+
+/// Whether a proof of Raster's check program, already verified against that
+/// program's id, voids this claim: its journal states a fault, and names the
+/// digest of the header a contract makes of the claim. Which fault it states
+/// is not read.
+///
+/// The check program holds a claim to the structure its own header names, so
+/// a journal of this claim's digest is of the procedure's structure.
+pub fn wiring_proof_is_of(
+    structure_digest: &str,
+    registered: &[PinnedInput],
+    submission: &ClaimSubmission,
+    journal: &PipelineFaultJournal,
+) -> bool {
+    parse_id(structure_digest) == Some(journal.structure_digest)
+        && submission.claim_digest(
+            structure_digest,
+            registered,
+            &submission.posted_run_inputs(),
+        ) == Ok(journal.claim_digest)
 }
 
 /// One entry of a stage's `input_manifest.json`.
@@ -289,6 +263,19 @@ pub fn read_input_manifest(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
     })
 }
 
+/// Whether a stage's input list is one every reader takes the same way, and
+/// one Raster's authorization program reads: the canonical encoding of what
+/// it holds, each entry a SHA-256 commitment in an encoding Raster has.
+pub fn readable_input_manifest(bytes: &[u8]) -> bool {
+    let Ok(entries) = serde_json::from_slice::<BTreeMap<String, ManifestEntry>>(bytes) else {
+        return false;
+    };
+    read_input_manifest(bytes).is_some()
+        && entries.values().all(|entry| {
+            entry.r#type == "sha256" && matches!(entry.encoding.as_str(), "postcard" | "raster")
+        })
+}
+
 /// The hashes of a claim's checkpoint list, held to the root its submission
 /// stored. Every challenge-time comparison starts from them.
 ///
@@ -300,9 +287,6 @@ pub fn read_input_manifest(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointHashes {
     hashes: Vec<String>,
-    /// The commitment of every run input the claim posted. A contract holds
-    /// their digest, and is presented the commitments with a challenge.
-    posted: Vec<String>,
 }
 
 impl CheckpointHashes {
@@ -332,10 +316,7 @@ impl CheckpointHashes {
                 presented,
             });
         }
-        Ok(Self {
-            hashes,
-            posted: submission.posted_run_inputs(),
-        })
+        Ok(Self { hashes })
     }
 
     pub fn len(&self) -> usize {
@@ -359,7 +340,7 @@ impl CheckpointHashes {
                 challenged: stage,
                 stages: self.hashes.len(),
             })?;
-        // A checkpoint is a struct of strings and always encodes.
+        // A checkpoint that is not hashes throughout is none the list holds.
         let presented = checkpoint_hash(checkpoint).unwrap_or_default();
         if *listed != presented {
             return Err(ChallengeRefusal::NotTheCheckpoint {
@@ -369,6 +350,26 @@ impl CheckpointHashes {
             });
         }
         Ok(checkpoint)
+    }
+
+    /// Hold a presented input list to the hash a stage's checkpoint commits
+    /// to.
+    fn listed<'a>(
+        &self,
+        stage: u32,
+        checkpoint: &Checkpoint,
+        input_manifest: &'a [u8],
+    ) -> std::result::Result<&'a [u8], ChallengeRefusal> {
+        let checkpoint = self.opened(stage, checkpoint)?;
+        let presented = hex::encode(Sha256::digest(input_manifest));
+        if checkpoint.input_commitment != presented {
+            return Err(ChallengeRefusal::NotTheInputManifest {
+                stage,
+                committed: checkpoint.input_commitment.clone(),
+                presented,
+            });
+        }
+        Ok(input_manifest)
     }
 
     /// What a contract reads when a stage challenge arrives: the program id
@@ -389,119 +390,62 @@ impl CheckpointHashes {
         })
     }
 
-    /// Whether one input of a stage is from where the procedure says it
-    /// comes: an earlier stage's output for an input the program takes from
-    /// one, a pinned commitment for an input bound to fixed data, a value
-    /// the claim posted for an input the run gives.
-    /// `input_manifest` is the bytes of the stage's
-    /// `input_manifest.json`; `producer` is the checkpoint the stage's own
-    /// checkpoint names as the input's producer, when it names one.
+    /// Whether a stage's input list can be read. `input_manifest` is the
+    /// bytes of the stage's `input_manifest.json`.
     ///
-    /// A challenger points at the stage and the input. The claimer's
-    /// checkpoint says where the input came from, so nothing here is the
-    /// challenger's word. Which earlier stage is the right one is not judged:
-    /// every output says which step produced it and the consuming stage
-    /// checks that. This holds only that the input is a real earlier output
-    /// of the right kind, or an empty value.
-    pub fn check_link(
+    /// Raster's wiring proof and its fault proof both begin from its
+    /// authorization program reading this list. That program stops on a list
+    /// it cannot read, and then nothing can be proven of the stage, so a
+    /// claim that commits to one is void by rule.
+    pub fn check_readable(
         &self,
-        pins: &ProgramPins,
         stage: u32,
         checkpoint: &Checkpoint,
         input_manifest: &[u8],
+    ) -> std::result::Result<Option<ClaimFault>, ChallengeRefusal> {
+        let list = self.listed(stage, checkpoint, input_manifest)?;
+        Ok((!readable_input_manifest(list)).then_some(ClaimFault::UnreadableInputs))
+    }
+
+    /// Whether the check a claim's records name for one input of its result
+    /// stage is the stage whose output the result stage loaded.
+    ///
+    /// A contract takes a claim's record from that check, at the position
+    /// the records name. The result stage is too short to be disputed, so
+    /// the position is held here: `result` is the claim's last checkpoint,
+    /// `input_manifest` its input list, and `producer` the checkpoint at the
+    /// position the records name for `input`. Raster's proof holds the
+    /// result stage to the stage the structure gives it, so a position that
+    /// passes here is a stage with that stage's output.
+    pub fn check_read_check(
+        &self,
+        stated: &StatedRecords,
+        result: &Checkpoint,
+        input_manifest: &[u8],
         input: &str,
-        producer: Option<&Checkpoint>,
-    ) -> std::result::Result<LinkCheck, ChallengeRefusal> {
-        let checkpoint = self.opened(stage, checkpoint)?;
-        let presented = hex::encode(Sha256::digest(input_manifest));
-        if checkpoint.input_commitment != presented {
-            return Err(ChallengeRefusal::NotTheInputManifest {
-                stage,
-                committed: checkpoint.input_commitment.clone(),
-                presented,
-            });
+        producer: &Checkpoint,
+    ) -> std::result::Result<Option<ClaimFault>, ChallengeRefusal> {
+        let stage = self.hashes.len() as u32 - 1;
+        let list = self.listed(stage, result, input_manifest)?;
+        let position =
+            *stated
+                .result_inputs
+                .get(input)
+                .ok_or_else(|| ChallengeRefusal::NoStatedCheck {
+                    input: input.to_string(),
+                })?;
+        if !readable_input_manifest(list) {
+            return Ok(Some(ClaimFault::UnreadableInputs));
         }
-        let program = pins
-            .program(&checkpoint.program_commitment)
-            .ok_or(ChallengeRefusal::UnapprovedStage { stage })?;
-        let piped = program.piped_input(input);
-        let pinned = program.pinned_input(input);
-        let from_run = program.run_inputs.iter().any(|run| run == input);
-        // A name the program's entry does not list is not an input of it.
-        if piped.is_none() && pinned.is_none() && !from_run {
-            return Err(ChallengeRefusal::NotAnInput {
+        let inputs = read_input_manifest(list).unwrap_or_default();
+        let loaded = inputs
+            .get(input)
+            .ok_or_else(|| ChallengeRefusal::NotAnInput {
                 stage,
                 input: input.to_string(),
-            });
-        }
-
-        let void = |fault| Ok(LinkCheck::Void(fault));
-        let Some(inputs) = read_input_manifest(input_manifest) else {
-            return void(LinkFault::UnreadableInputList);
-        };
-        let Some(loaded) = inputs.get(input) else {
-            return void(LinkFault::InputMissing);
-        };
-        let Some(piped) = piped else {
-            // Bound to fixed data: the model's, or another pinned identity.
-            // The stage checks what it loads against that identity as it
-            // runs, and a challenger can show a lie about that check only by
-            // running the stage on the same input, which it holds only if
-            // the input is a pinned one.
-            if pinned.is_some_and(|pinned| pinned.values.contains(loaded)) {
-                return Ok(LinkCheck::Linked);
-            }
-            // Given by the run: the claimer posted it, or a challenger has
-            // nothing to run the stage on. What the value says is not judged
-            // here. The stage checks it as it runs, and a replay on the
-            // posted value shows a stage that said otherwise.
-            if from_run {
-                if self.posted.contains(loaded) {
-                    return Ok(LinkCheck::Linked);
-                }
-                return void(LinkFault::NotAPostedValue {
-                    loaded: loaded.clone(),
-                });
-            }
-            return void(LinkFault::NotAPinnedValue {
-                loaded: loaded.clone(),
-            });
-        };
-        if piped.empty_values.contains(loaded) {
-            return Ok(LinkCheck::Linked);
-        }
-        let Some(&index) = checkpoint.input_sources.get(input) else {
-            return void(LinkFault::NoProducer {
-                loaded: loaded.clone(),
-            });
-        };
-        if index >= stage {
-            return void(LinkFault::ProducerNotEarlier { producer: index });
-        }
-        let producer = self.opened(
-            index,
-            producer.ok_or(ChallengeRefusal::ProducerNotPresented {
-                stage,
-                producer: index,
-            })?,
-        )?;
-        let of_right_kind = pins
-            .program(&producer.program_commitment)
-            .is_some_and(|program| piped.producers.contains(&program.stage));
-        if !of_right_kind {
-            return void(LinkFault::ProducerOfWrongKind {
-                producer: index,
-                program_commitment: producer.program_commitment.clone(),
-            });
-        }
-        if producer.output_commitment != *loaded {
-            return void(LinkFault::NotTheProducersOutput {
-                producer: index,
-                loaded: loaded.clone(),
-                produced: producer.output_commitment.clone(),
-            });
-        }
-        Ok(LinkCheck::Linked)
+            })?;
+        let producer = self.opened(position, producer)?;
+        Ok((producer.output_commitment != *loaded).then_some(ClaimFault::NotTheReadCheck))
     }
 }
 
@@ -514,19 +458,6 @@ pub fn first_unapproved_stage(pins: &ProgramPins, list: &CheckpointList) -> Opti
         .map(|index| index as u32)
 }
 
-/// `IwebsClaims.ClaimFault` in the contract's order: the number the contract
-/// holds for a void claim names the fault at that place. The first is no
-/// fault. The second is [`StageAdmission::UnapprovedProgram`], and the rest
-/// are what [`LinkFault::name`] gives.
-pub const CLAIM_FAULTS: [&str; 6] = [
-    "None",
-    "UnapprovedProgram",
-    "UnreadableInputs",
-    "NotAnEarlierOutput",
-    "NotAPinnedValue",
-    "NotAPostedValue",
-];
-
 /// Which rule settles a difference between a claimed checkpoint and the one a
 /// challenger recomputed for the same stage. Only a differing output is a
 /// matter for a replay: a replay runs the claimer's own program on the
@@ -537,14 +468,11 @@ pub enum Settlement {
     StageOrder,
     /// The claim names another program: the approved-set comparison.
     ProgramCheck,
-    /// The claim ran the stage on other inputs than the challenger did, or
-    /// names other producers. The challenger's own replay settles nothing
-    /// here, since it is a run on inputs the claimer did not use. The link
-    /// comparison voids the claim when an input taken from an earlier stage is
-    /// not that stage's output. Otherwise the input is model data, a run input
-    /// or a real earlier output, which the stage's own checks judge, and what
-    /// is left to dispute is whether the claimed output follows from the
-    /// claimer's inputs: a replay on those.
+    /// The claim ran the stage on other inputs than the challenger did. The
+    /// challenger's own replay settles nothing here, since it is a run on
+    /// inputs the claimer did not use. Raster's checks say whether the
+    /// inputs are the ones the pipeline gives the stage, and a proof of them
+    /// voids a claim whose are not.
     Inputs,
     /// Same program and inputs, another output: a replay of the stage.
     Replay,
@@ -557,9 +485,7 @@ pub fn settlement(claimed: &Checkpoint, recomputed: &Checkpoint) -> Settlement {
         Settlement::StageOrder
     } else if claimed.program_commitment != recomputed.program_commitment {
         Settlement::ProgramCheck
-    } else if claimed.input_commitment != recomputed.input_commitment
-        || claimed.input_sources != recomputed.input_sources
-    {
+    } else if claimed.input_commitment != recomputed.input_commitment {
         Settlement::Inputs
     } else if claimed.output_commitment != recomputed.output_commitment
         || claimed.output_sha256 != recomputed.output_sha256

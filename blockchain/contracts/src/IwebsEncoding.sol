@@ -204,47 +204,6 @@ library IwebsEncoding {
         }
     }
 
-    // --- a checkpoint and its list: `checkpoint_hash`, `checkpoints_root` ---
-
-    uint256 internal constant TREE_DEPTH = 20;
-
-    function checkpointHash(Checkpoint memory checkpoint) internal pure returns (bytes32) {
-        bytes memory sources = abi.encodePacked(count(checkpoint.inputSources.length));
-        for (uint256 i = 0; i < checkpoint.inputSources.length; i++) {
-            sources = abi.encodePacked(
-                sources, text(checkpoint.inputSources[i].name), le32(checkpoint.inputSources[i].position)
-            );
-        }
-        return sha256(
-            abi.encodePacked(
-                "iris/checkpoint/v1\x00",
-                text(checkpoint.stage),
-                hash(checkpoint.program),
-                hash(checkpoint.inputCommitment),
-                sources,
-                hash(checkpoint.outputCommitment),
-                hash(checkpoint.outputSha256)
-            )
-        );
-    }
-
-    /// The list commitment a checkpoint hash at `index` and its path give,
-    /// for a list of `total` checkpoints.
-    function listRoot(bytes32 checkpoint, uint32 index, uint32 total, bytes32[] memory path)
-        internal
-        pure
-        returns (bytes32)
-    {
-        require(path.length == TREE_DEPTH && index < total, "not an opening");
-        bytes32 node = sha256(abi.encodePacked(bytes1(0x00), checkpoint));
-        for (uint256 height = 0; height < TREE_DEPTH; height++) {
-            node = (index >> height) & 1 == 0
-                ? sha256(abi.encodePacked(bytes1(0x01), node, path[height]))
-                : sha256(abi.encodePacked(bytes1(0x01), path[height], node));
-        }
-        return sha256(abi.encodePacked("iris/checkpoints/v1\x00", le32(total), hash(node)));
-    }
-
     // --- a Raster trace commitment header ---
 
     /// A number as postcard writes it: seven bits a byte, low first.
@@ -404,13 +363,23 @@ library IwebsEncoding {
 
     function procedureId(Procedure memory procedure) internal pure returns (bytes32) {
         bytes memory encoded = abi.encodePacked(
-            "iris/procedure/v4\x00",
+            "iris/procedure/v5\x00",
             le32(procedure.version),
             text(procedure.procedureKind),
             text(procedure.family),
             procedure.programs,
-            count(procedure.models.length)
+            hash(procedure.structureDigest),
+            count(procedure.inputs.length)
         );
+        for (uint256 i = 0; i < procedure.inputs.length; i++) {
+            encoded = abi.encodePacked(
+                encoded,
+                text(procedure.inputs[i].name),
+                le32(procedure.inputs[i].len),
+                hash(procedure.inputs[i].root)
+            );
+        }
+        encoded = abi.encodePacked(encoded, count(procedure.models.length));
         for (uint256 i = 0; i < procedure.models.length; i++) {
             encoded = abi.encodePacked(
                 encoded,

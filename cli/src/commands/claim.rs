@@ -11,9 +11,11 @@ pub(crate) enum ClaimCommand {
     /// into a new directory, with the case it posted: what a challenger
     /// starts from.
     Fetch(ClaimFetchArgs),
-    /// Ask of a fetched claim what no replay shows: whether every checkpoint
-    /// names an approved program, and whether every input a stage takes from
-    /// an earlier one is that stage's output. Nothing is run.
+    /// Ask of a fetched claim what no replay shows: whether every stage's
+    /// input list can be read, whether each record is read from the check the
+    /// result stage read, and, of a wiring proof, whether it is of this
+    /// claim. Nothing is run. How the stages are wired is Raster's to judge:
+    /// `challenge build --prove-wiring` makes the proof.
     Audit(ClaimAuditArgs),
     /// Post the data `claim build` prepared, and write where it is into the
     /// claim's submission.
@@ -52,11 +54,16 @@ pub(crate) struct ClaimAuditArgs {
     #[arg(long)]
     pins: Option<PathBuf>,
 
+    /// A wiring proof of the claim, as `challenge build --prove-wiring`
+    /// wrote it (`wiring_proof.bin`).
+    #[arg(long = "wiring-proof")]
+    wiring_proof: Option<PathBuf>,
+
     /// Write every call a contract can be asked of the claim with no replay,
-    /// as a JSON list: a `voidClaim` for each checkpoint's program and for
-    /// each input its program takes, each with what the contract is
-    /// expected to answer. The calls that point at a fault are the ones to
-    /// send.
+    /// as a JSON list: a `voidClaim` for each checkpoint's input list, for
+    /// each input a record is read through, and for the wiring proof, each
+    /// with what the contract is expected to answer. The calls that show a
+    /// fault are the ones to send.
     #[arg(long)]
     calls: Option<PathBuf>,
 }
@@ -333,10 +340,11 @@ pub(crate) fn run(command: ClaimCommand) -> Result<ExitCode> {
                 submission_path: absolute(&base_dir, &args.submission),
                 specification_path: absolute(&base_dir, &args.specification),
                 pins_path: args.pins.map(|path| absolute(&base_dir, &path)),
+                wiring_proof_path: args.wiring_proof.map(|path| absolute(&base_dir, &path)),
             })?;
             println!("checkpoints: {}", audit.checkpoints);
-            println!("programs approved: {}", audit.programs_approved);
-            println!("inputs held to their origin: {}", audit.inputs_linked);
+            println!("input lists read: {}", audit.input_lists_read);
+            println!("records held to their check: {}", audit.records_held);
             println!("faults: {}", audit.faults.len());
             for fault in &audit.faults {
                 let input = fault

@@ -481,6 +481,7 @@ dependencies = [
  "hex",
  "procedure-definition",
  "raster-core",
+ "risc0-zkvm",
  "sha2",
  "source-phase",
 ]

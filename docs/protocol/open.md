@@ -65,17 +65,21 @@ decided. The last is what Raster would have to change.
   challenger stated for it (`TerminalMatch`). The contract does not take it,
   so such a challenge cannot be dismissed on chain. It needs the stated
   output compared with the one the window ends in.
-- **Raster's claim is not the claim.** Raster commits to a pipeline run with a
-  header over Merkle trees, of a pinned structure, and proves a stage's place
-  in that structure in a guest. No contract here reads that header or checks
-  those proofs: reading them is IWEBS's to write, and
-  [a proposal](../proposals/raster-claim-adapters.md) says how. So a claim
-  is still IWEBS's checkpoint list, a stage's place is still checked by the
-  contract's own rules, and the stage challenge and its defence rule are
-  IWEBS's copy of the ones Raster had before
-  (`blockchain/rules/src/checks/stage_dispute.rs`). The manifest is Raster's:
-  IWEBS derives the same structure digest from it, and the parity gate holds
-  the two to each other.
+- **Raster's defence is not taken.** A claim is Raster's now: a contract makes
+  Raster's header of it, and a proof of Raster's check program voids one wired
+  wrongly ([how](../proposals/raster-claim-adapters.md)). Two things of
+  Raster's are still not used. A challenge of a stage's wiring with no proof,
+  which condemns a claim nobody defends in time, is not taken: it needs a
+  clock. And the stage challenge and its defence rule are IWEBS's copy of the
+  ones Raster had before (`blockchain/rules/src/checks/stage_dispute.rs`),
+  where Raster now wraps the fault proof in a defence proof.
+- **No wiring proof of a real model's claim.** The proofs made are of the
+  small test models' claims, of 87 and 262 checkpoints. The proof is of the
+  whole checkpoint list, so its cost grows with the list.
+- **No lying claim tests the two rules a contract judges itself on the
+  blockchains.** An input list that cannot be read, and a record read from
+  another check, are held by the Rust tests and the contracts' own, and an
+  honest claim is asked every such question.
 - **The constants are run inputs.** The empty values a pipeline starts from
   (`no_source`, `empty_prompt`, `empty_sequence`, `no_claim`) are run inputs
   the import gives, and a procedure pins their commitments. Raster's advice is
@@ -102,11 +106,16 @@ decided. The last is what Raster would have to change.
 
 ## Open in the tools
 
-- **A claim whose list of stages is not the pipeline's.** `challenge build`
-  runs a claim whose every stage is one the pipeline of its run has, each named
-  once. It refuses a claim that repeats a stage name or names one the pipeline
-  lacks. The stages' schedule checks refuse such a run, so its final record
-  is not valid, but no command shows that.
+- **A claim whose list of stages is not the pipeline's.** Raster's checks
+  state it as a fault of the layout, and their proof voids the claim. No test
+  tells that lie. `challenge build` still refuses to run a claim that repeats
+  a stage name or names one the pipeline lacks.
+- **`challenge build` runs a claim after finding it wired wrongly.** It
+  reports what Raster's checks find, proves it when asked, and goes on to run
+  and replay the claim as its checkpoints arrange it. It should stop at the
+  proof ([what is left](../proposals/raster-claim-adapters.md#what-went-and-what-is-left-to-go)).
+- **The claims contract is 138 bytes under the size a contract may be.** Three
+  libraries already hold what could be moved out of it.
 - **No fault proof of a full-size stage.** The proofs made so far are of a
   small fixture and of the small test case. How long a window of a real stage
   takes to prove is not measured.

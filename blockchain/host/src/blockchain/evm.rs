@@ -133,15 +133,86 @@ impl OpenedChallenge {
     }
 }
 
-/// The ids of Raster's two proof programs, which a contract pins: the
-/// transition program a fault proof is a proof of, and the authorization
-/// program a fault proof's inputs were checked by.
+/// The ids of Raster's proof programs, which a contract pins: the transition
+/// program a fault proof is a proof of, the authorization program a stage's
+/// input list is read by, and the check program a wiring proof is a proof of.
 pub fn proof_programs() -> Value {
     json!({
         "transition_image_id": hex0x(&raster_prover::pipeline_check::transition_guest_image_id()),
         "authorization_image_id":
             hex0x(&raster_prover::authorization::authorization_guest_image_id()),
+        "pipeline_check_image_id":
+            hex0x(&raster_prover::pipeline_check::pipeline_check_guest_image_id()),
     })
+}
+
+/// A wiring proof as a contract is given it.
+pub struct SealedWiringProof {
+    /// The journal's bytes as RISC Zero wrote them.
+    pub journal: Vec<u8>,
+    /// The verifier's selector, then the Groth16 proof.
+    pub seal: Vec<u8>,
+    /// The fault the proof states.
+    pub decoded: raster_core::pipeline_structure::challenge::PipelineFaultJournal,
+}
+
+/// Read a wiring proof (`wiring_proof.bin`) and lay it out for a contract.
+/// Only a Groth16 proof is verified on chain, and only one this build of
+/// Raster verifies, of a fault, is worth sending.
+pub fn sealed_wiring_proof(receipt_path: &Path) -> Result<SealedWiringProof> {
+    use raster_core::pipeline_structure::challenge::CheckJournal;
+
+    let bytes = std::fs::read(receipt_path)
+        .with_context(|| format!("reading the wiring proof {}", receipt_path.display()))?;
+    let receipt: risc0_zkvm::Receipt =
+        postcard::from_bytes(&bytes).context("the wiring proof is not a RISC Zero receipt")?;
+    let risc0_zkvm::InnerReceipt::Groth16(inner) = &receipt.inner else {
+        anyhow::bail!("the wiring proof is not a Groth16 proof, the one kind a contract verifies");
+    };
+    let CheckJournal::Fault(decoded) =
+        raster_prover::pipeline_check::verify_check_receipt(&receipt)
+            .map_err(|error| anyhow::anyhow!("the wiring proof does not verify: {error}"))?
+    else {
+        anyhow::bail!("the proof states no fault of the claim's wiring");
+    };
+    let journal = receipt.journal.bytes.clone();
+    // The contract finds its fields by walking the journal's bytes. That
+    // reading is held to the decoded journal here, so a journal laid out
+    // another way is caught before anything is sent.
+    let read = blockchain_evm::read_check_journal(&journal)
+        .flatten()
+        .context("the journal's bytes are not laid out as the contract reads them")?;
+    ensure!(
+        read.claim_digest == decoded.claim_digest
+            && read.structure_digest == decoded.structure_digest
+            && read.authorization_image_id.map(|id| id.to_vec()) == decoded.authorization_image_id,
+        "the contract would read other fields from the journal than it holds"
+    );
+    let mut seal = inner.verifier_parameters.as_bytes()[..4].to_vec();
+    seal.extend(&inner.seal);
+    Ok(SealedWiringProof {
+        journal,
+        seal,
+        decoded,
+    })
+}
+
+/// A wiring proof's journal and seal as a contract takes them, and what the
+/// contract reads from the journal. Of no claim: this is the proof alone.
+pub fn wiring_proof_parts(receipt_path: &Path) -> Result<Value> {
+    let proof = sealed_wiring_proof(receipt_path)?;
+    Ok(json!({
+        "journal": hex0x(&proof.journal),
+        "seal": hex0x(&proof.seal),
+        "proves": proof.decoded.fault.to_string(),
+        "verdict": {
+            "claim_digest": hex0x(&proof.decoded.claim_digest),
+            "structure_digest": hex0x(&proof.decoded.structure_digest),
+            "authorization_image_id": proof.decoded.authorization_image_id.as_deref().map(hex0x),
+            "pipeline_check_image_id":
+                hex0x(&raster_prover::pipeline_check::pipeline_check_guest_image_id()),
+        },
+    }))
 }
 
 /// A fault proof as a contract is given it.

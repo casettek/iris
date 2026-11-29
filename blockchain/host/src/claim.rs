@@ -158,6 +158,8 @@ pub fn build_claim(options: ClaimBuildOptions) -> Result<ClaimBuildResult> {
         };
         let mut submission: ClaimSubmission = procedure_definition::read_json(path)?;
         submission.procedure = procedure.id();
+        // The inputs an import gives are the procedure's to state.
+        submission.raster.leave_to(&procedure.inputs);
         if let Some(claimer) = options.claimer {
             anyhow::ensure!(
                 blockchain_rules::checks::is_address(&claimer),
@@ -173,6 +175,58 @@ pub fn build_claim(options: ClaimBuildOptions) -> Result<ClaimBuildResult> {
         )
         .context("preparing the claim's data")?;
         posting.write(&result.pipeline_dir)?;
+        // The header a contract makes of the claim, from the procedure and
+        // from what is about to be posted, is the one Raster makes of the
+        // run. If it is not, the procedure's template and this run's
+        // pipeline differ, and no proof of Raster's checks would be about
+        // this claim.
+        let own = crate::challenge::raster_claim(
+            &prepared.manifest_path,
+            &procedure_definition::read_checkpoint_list(&result.checkpoint_list_path)?,
+        )?;
+        let made = submission
+            .header(
+                &procedure.structure_digest,
+                &procedure.inputs,
+                &posting.contents()?.run_inputs,
+            )
+            .map_err(|rejection| {
+                anyhow::anyhow!("a contract makes no header of this claim: {rejection}")
+            })?;
+        if made != own.header {
+            let mut differs = Vec::new();
+            if made.structure_digest != own.header.structure_digest {
+                differs.push(format!(
+                    "the procedure's structure is {}, and the run's is {}",
+                    hex::encode(made.structure_digest),
+                    hex::encode(own.header.structure_digest)
+                ));
+            }
+            let names: std::collections::BTreeSet<&String> =
+                made.inputs.keys().chain(own.header.inputs.keys()).collect();
+            for name in names {
+                match (made.inputs.get(name), own.header.inputs.get(name)) {
+                    (Some(a), Some(b)) if a == b => {}
+                    (Some(a), Some(b)) => differs.push(format!(
+                        "`{name}` has {} value(s) under {}, and the run's has {} under {}",
+                        a.len,
+                        hex::encode(a.root),
+                        b.len,
+                        hex::encode(b.root)
+                    )),
+                    (Some(_), None) => differs.push(format!("the run has no `{name}`")),
+                    (None, _) => differs.push(format!("the claim names no `{name}`")),
+                }
+            }
+            if made.result != own.header.result {
+                differs.push(String::from("the result differs"));
+            }
+            anyhow::bail!(
+                "the header a contract makes of this claim is not the one Raster makes of the \
+                 run: {}",
+                differs.join("; ")
+            );
+        }
         if let Some(reason) =
             crate::claim_check::claim_rejection(&procedure, path, posting.contents()?)?
         {
@@ -289,6 +343,12 @@ fn write_claim_result(
         }
     });
     let claim_submission_path = if results.len() == prepared_run.procedure_kind.inferences() {
+        // The claim Raster makes of the run: its header over the run's
+        // inputs and these checkpoints.
+        let raster = crate::challenge::raster_claim(
+            manifest_path,
+            &procedure_definition::read_checkpoint_list(&checkpoint_list_path)?,
+        )?;
         // The procedure and what was posted are filled in by
         // `build_claim`, which knows the contract.
         let submission = ClaimSubmission::from_run(
@@ -316,6 +376,7 @@ fn write_claim_result(
                 })
                 .collect::<Result<_>>()?,
             &checkpointed.pipeline_dir,
+            &raster,
         )?;
         let path = checkpointed.pipeline_dir.join(CLAIM_SUBMISSION_JSON);
         procedure_definition::write_json(&path, &submission)?;
@@ -700,7 +761,7 @@ mod tests {
     fn claim_result_writes_existing_artifact_names() {
         let base = temp_dir("claim-result");
         fs::create_dir_all(&base).unwrap();
-        write_stage(&base, "check_c0", "abc", b"output");
+        write_stage(&base, "check_c0", &"ab".repeat(32), b"output");
         let manifest_path = base.join("Raster.toml");
         fs::write(&manifest_path, "[pipeline]\nname = \"test\"\n").unwrap();
 
@@ -802,19 +863,19 @@ mod tests {
             checkpoints: vec![
                 procedure_definition::Checkpoint {
                     stage: String::from("stage_a"),
-                    program_commitment: String::from("program-a"),
+                    program_commitment: "a0".repeat(32),
                     input_sources: Default::default(),
-                    input_commitment: String::from("input-a"),
-                    output_commitment: String::from("output-a"),
-                    output_sha256: String::from("sha-a"),
+                    input_commitment: "a1".repeat(32),
+                    output_commitment: "a2".repeat(32),
+                    output_sha256: "a3".repeat(32),
                 },
                 procedure_definition::Checkpoint {
                     stage: String::from("stage_b"),
-                    program_commitment: String::from("program-b"),
+                    program_commitment: "b0".repeat(32),
                     input_sources: Default::default(),
-                    input_commitment: String::from("input-b"),
-                    output_commitment: String::from("output-b"),
-                    output_sha256: String::from("sha-b"),
+                    input_commitment: "b1".repeat(32),
+                    output_commitment: "b2".repeat(32),
+                    output_sha256: "b3".repeat(32),
                 },
             ],
         };

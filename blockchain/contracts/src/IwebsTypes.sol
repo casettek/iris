@@ -27,9 +27,17 @@ struct Procedure {
     string procedureKind;
     string family;
     // The part of the id's encoding that lists the approved programs: a
-    // count, then each program's stage, id, piped inputs, run inputs and
-    // pinned inputs. The registry walks it for each program's stage.
+    // count, then each program's stage and id. The registry walks it for
+    // each program's stage.
     bytes programs;
+    // Raster's digest of the pipeline's structure: for each stage its
+    // program, and for each input the one earlier stage or the one run input
+    // value it is. A claim's header must name it.
+    bytes32 structureDigest;
+    // The run inputs an import gives: the models' data and the values a
+    // pipeline starts from. A claim's header states each as it is here.
+    // Every other run input is a run's own, and a claim posts it.
+    RunInput[] inputs;
     Model[] models;
     bool rawPrompt;
     uint32 maxNewTokens;
@@ -57,19 +65,34 @@ struct Procedure {
     bytes32 relayRecipe;
 }
 
-// What a procedure says of one input of one of its programs: where the
-// input may come from. An input can be of more than one kind.
-struct InputRule {
-    // Taken from an earlier stage: the stages that may produce it, each as
-    // the hash of its name, and the empty values it may hold in place of one.
-    bool piped;
-    bytes32[] producers;
-    bytes32[] emptyValues;
-    // Bound to fixed data, such as the model's: the commitments it may hold.
-    bool pinned;
-    bytes32[] pinnedValues;
-    // Given by the run itself.
-    bool run;
+// One run input as Raster's claim header states it: how many values a run
+// gives it, and Raster's root over their commitments.
+struct RunInput {
+    string name;
+    uint32 len;
+    bytes32 root;
+}
+
+// One run input of a claim, by its name. For a run's own input, `posted` is
+// where each of its values is among the run inputs the claim posted, in the
+// order its blobs state them. For an input the procedure registers it is
+// empty: the procedure says what that input holds.
+struct ClaimInput {
+    string name;
+    uint32[] posted;
+}
+
+// What a claim states towards Raster's header of it:
+// `blockchain_rules::checks::RasterHeader`. A contract makes the header from
+// these, the procedure and the claim's checkpoints, so a claim cannot state
+// one of another structure, of other model data, or over a value it did not
+// post.
+struct RasterHeader {
+    // In ascending order of their names' bytes.
+    ClaimInput[] inputs;
+    uint32 resultStage;
+    bytes32 resultPayload;
+    bytes32 resultStructural;
 }
 
 // --- a claim: `blockchain_rules::checks::ClaimSubmission` ---
@@ -182,6 +205,8 @@ struct Claim {
     Consensus consensus;
     uint32 checkpointCount;
     bytes32 checkpointsRoot;
+    // What the claim states towards Raster's header.
+    RasterHeader raster;
     // What the claim's proof states of its records, which one of the posted
     // blobs must list by digest.
     StatedRecords stated;
@@ -190,12 +215,13 @@ struct Claim {
 
 // --- a challenge: `blockchain_rules::checks::ChallengeSubmission` ---
 
-// `procedure_definition::checkpoint::Checkpoint`
+// `procedure_definition::checkpoint::Checkpoint`, as Raster commits to one:
+// the stage's name, its program, the hash of its input list, and its output's
+// two commitments.
 struct Checkpoint {
     string stage;
     bytes32 program;
     bytes32 inputCommitment;
-    NamedPosition[] inputSources;
     bytes32 outputCommitment;
     bytes32 outputSha256;
 }
@@ -224,29 +250,52 @@ struct Challenge {
     PostedBlob[] availability;
 }
 
-// --- a fault a challenger points at, with no replay ---
+// --- a fault a challenger shows, with no replay ---
 
-// A checkpoint that is not one the procedure allows: the claim's own
-// checkpoint at a stage, opened, and what is asked of it.
+// Why a claim is void: `blockchain_rules::checks::ClaimFault`. The first
+// stands for no fault.
+enum ClaimFault {
+    None,
+    // A proof of Raster's check program states a fault of the claim's
+    // wiring: a stage ran another program, loaded an input from somewhere
+    // other than the structure says, the stage list is not the pipeline's,
+    // or the result is not the result stage's output.
+    Wiring,
+    // A stage's committed input list cannot be read one way only. Raster's
+    // proofs begin from reading it, so nothing can be proven of such a stage.
+    UnreadableInputs,
+    // The check the claim's records name for an input of its result stage
+    // is not the stage whose output the result stage loaded.
+    NotTheReadCheck
+}
+
+// A fault of a claim, shown: which one, and what shows it. The fields a
+// fault does not use are left empty and are not read.
 //
-// With `input` empty the question is the stage's program, and nothing after
-// `path` is read. With an input named the question is where that input comes
-// from: `manifest` is the bytes of the input list the checkpoint commits to,
-// and `producer` the checkpoint its own checkpoint names as the input's
-// producer, when it names one. For an input the run gives, `posted` is the
-// commitment of every run input the claim posted, in the order its blobs
-// state them: the contract holds their digest.
-struct CheckpointFault {
+// `Wiring`: `journal` is the journal of Raster's check program as RISC Zero
+// wrote it, and `seal` the Groth16 seal over it as RISC Zero's verifier takes
+// it.
+//
+// `UnreadableInputs`: `checkpoint` is the claim's own at `stage`, opened with
+// `path`, and `manifest` the bytes of the input list it commits to.
+//
+// `NotTheReadCheck`: `stated` is the records the claim stated, `checkpoint`
+// the claim's last, opened with `path`, `manifest` its input list, `input`
+// the input of it a record is read through, and `producer` the checkpoint the
+// records name for that input, opened with `producerPath`.
+struct ShownFault {
     bytes32 claimId;
+    ClaimFault fault;
+    bytes journal;
+    bytes seal;
     uint32 stage;
     Checkpoint checkpoint;
     bytes32[] path;
-    string input;
     bytes manifest;
-    bool hasProducer;
+    StatedRecords stated;
+    string input;
     Checkpoint producer;
     bytes32[] producerPath;
-    bytes32[] posted;
 }
 
 /// A Raster fault proof of a challenger's trace: the journal of Raster's

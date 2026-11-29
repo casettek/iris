@@ -42,6 +42,14 @@ pub(crate) enum EvmCommand {
         #[arg(long, requires = "challenge")]
         submission: Option<PathBuf>,
     },
+    /// A wiring proof's journal and seal as a contract takes them, and what
+    /// a contract reads from the journal.
+    WiringProof {
+        /// The `wiring_proof.bin` that `challenge build --prove-wiring`
+        /// wrote.
+        #[arg(long)]
+        receipt: PathBuf,
+    },
     /// The ids of Raster's proof programs that a contract pins.
     ProofPrograms,
 }
@@ -76,6 +84,9 @@ pub(crate) fn run(command: EvmCommand) -> Result<ExitCode> {
             )?,
             EvmCommand::FaultProof { receipt, .. } => {
                 evm::fault_proof_parts(&absolute(&base_dir, &receipt))?
+            }
+            EvmCommand::WiringProof { receipt } => {
+                evm::wiring_proof_parts(&absolute(&base_dir, &receipt))?
             }
             EvmCommand::ProofPrograms => evm::proof_programs(),
         };

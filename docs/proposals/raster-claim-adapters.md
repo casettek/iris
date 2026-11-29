@@ -1,26 +1,25 @@
 # Raster's claim on the blockchains, read by adapters in IWEBS
 
-Proposed November 28, 2026, and taken the same day: IWEBS adopts Raster's rules for how a
-pipeline is wired in place of its own. Steps 1 and 2 are built, and no contract has changed
-yet. It replaces step 3 of
+Proposed and taken November 28, 2026: IWEBS adopts Raster's rules for how a pipeline is wired
+in place of its own. Steps 1 to 3 are built. Step 4, what is left to delete, is not. It
+replaces step 3 of
 [Following Raster's pipeline structure commitment](raster-pipeline-structure.md).
 
 Two conditions hold the design:
 
 - **No lie becomes harder to catch.** What a claim states to a contract stays as it is, and
-  every wrong claim a contract voids today is voided after.
-- **The simplest way that does it.** Raster's own commands and proofs are used as they are.
-  IWEBS writes only what a contract needs in order to read them.
+  every wrong claim a contract voided before is voided or refused after.
+- **The simplest way that does it.** Raster's own functions and proofs are used as they are.
+  IWEBS writes only what a contract needs in order to use them.
 
 ## Goal
 
 **Raster judges how a claim's stages are wired, by its proof. IWEBS judges only what Raster
-cannot see: that a claim's data is posted, and that a stage's input list can be read. Raster
-does not change.**
+cannot see. Raster does not change.**
 
-Raster does not concern itself with blockchains. What a contract needs in order to read
+Raster does not concern itself with blockchains. What a contract needs in order to make
 Raster's claim and check Raster's proof is IWEBS's to write, as adapters.
-`RasterJournal.sol` already is one, for the fault proof.
+`RasterJournal.sol` already was one, for the fault proof.
 
 ## What a claim states
 
@@ -28,78 +27,90 @@ Unchanged, with the same checks when it is submitted: the procedure, the hash of
 text, the source and its record, the relays, each inference's output text with its record and
 result, the consensus, and the blobs with the attester's signature.
 
-What changes is the commitment under it. Today a claim carries a root of IWEBS's own making
-over its checkpoints. After, it carries Raster's header: the structure digest, a root for
-each run input, the result, and Raster's root over the checkpoints.
+What changed is the commitment under it. A claim carried a root of IWEBS's own making over
+its checkpoints. It now carries Raster's root over them, and a contract makes Raster's header
+over that.
 
 ## What catches each wrong claim
 
-| The claim | Today | After |
+| The claim | Before | Now |
 | --- | --- | --- |
 | A stage's output is not what its program gives | A challenger posts a trace. Only a fault proof dismisses it | The same |
 | A stage ran a program the procedure does not have | A contract rule | Raster's proof |
 | An input is not the output of an earlier stage | A contract rule | Raster's proof |
-| An input is not the model's | A contract rule: it must be one of the commitments the procedure pins | The header's root for that input must be the one the procedure registers, checked at submission. Raster's proof shows a stage that loaded another value |
-| An input is another allowed value: another layer's weights, another range's marks | The rules pass it. A replay and a challenge of the output show it | Raster's proof. Raster pins which value, not a set |
-| The list of stages is not the pipeline's | Nothing on a blockchain shows it | Raster's proof |
-| A run input was not posted | A contract rule | A contract rule, kept |
+| An input is not the model's | A contract rule: one of the commitments the procedure pins | The header holds the procedure's own root for that input, so the claim cannot state another. Raster's proof shows a stage that loaded another value |
+| An input is another allowed value: another layer's weights, another range's marks | The rules passed it. A replay and a challenge of the output showed it | Raster's proof. Raster pins which value, not a set |
+| The list of stages is not the pipeline's | Nothing on a blockchain showed it | Raster's proof |
+| A run input was not posted | A contract rule, shown after | The header is made over posted values only, so the claim cannot state one. Raster's proof shows a stage that loaded another value |
 | A stage's input list cannot be read | A contract rule | A contract rule, kept |
 | The check a claim's record is read from is not the one the result stage read | A contract rule: the input is not an earlier stage's output | A contract rule, kept for that one input |
 
-The last three stay because Raster's proof cannot make them.
+The last two stay because Raster's proof cannot make them.
 
-- **Posted.** Raster does not know what is on Celestia. The rule today compares the value a
-  stage loaded with the values the blobs hold. After, it compares a value under one of the
-  header's input roots with them. Raster's proof ties the stage to that value, so the two
-  together say what the rule says today. The attester signs what it signs today.
 - **Readable.** Raster's wiring proof and its fault proof both begin from its authorization
   program reading the stage's input list. That program stops on a list it cannot read, and
-  then there is no proof of anything about the stage. So such a claim has to be void by
-  rule, as it is today.
-- **The check a record is read from.** A checkpoint of IWEBS names the earlier stage each
+  then there is no proof of anything about the stage. So such a claim is void by rule.
+- **The check a record is read from.** A checkpoint of IWEBS named the earlier stage each
   input came from. Raster's does not: the structure says it. A contract reads one such
   pointer itself, when it takes a claim's record from the check the result stage read, and
   it cannot expand a structure to find that stage. The result stage is too short to be
   disputed, so the pointer has to be held to something. The rule stays for it: the stage a
   claim names as that check must be the one whose output the result stage loaded. Raster's
   proof says the result stage loaded what the structure gives it, so the two together say
-  what the rule says today.
+  what the rule said before.
+
+## A contract makes the header
+
+The first design had a claim submit Raster's header and a contract check it. That is not
+enough. Raster's check opens a value under each of the header's input roots, so whoever
+proves a fault has to know every value under them. A claimer that states its own roots is
+the only one who does, and a stage wired to a value nobody else knows could not be proven
+wrong.
+
+So a claim states no header. A contract makes it:
+
+| Part of the header | Where a contract takes it from |
+| --- | --- |
+| The structure digest | The procedure |
+| An input the import gives | The procedure, which registers its name, length and root |
+| Any other input | The values the claim names among the run inputs it posted |
+| The result stage and its outputs | The claim. Raster's proof shows a wrong one |
+| The checkpoint count and root | The claim, as before |
+
+Everything under the header is then something a challenger holds: the import, the posted
+run inputs, and the posted checkpoint list. That a run input is posted is no longer a fault
+shown after: a claim cannot state one that is not.
 
 ## On the blockchains
 
 **A procedure registers** its structure digest and, for each input the model's import gives,
-its name, length and root. The per-program input rules leave the registry. The programs'
-names stay: the reading of records asks which program a stage ran.
+its name, length and root. The per-program input rules left the registry and the procedure's
+id. The programs' names stay: the reading of records asks which program a stage ran.
 
-**A claim submits** the fields of Raster's header. The contract encodes them as Raster does
-and hashes them, which gives Raster's claim digest, and checks:
+The structure depends on whether the procedure requires a source, since a run with none has
+no source stage. So it is made where the procedure is, from the pipeline its runs are made
+of, and not in the pins an import writes.
 
-- the structure digest is the procedure's;
-- each input the procedure registers has that length and root;
-- the records the claim states are of the header's checkpoints root, as today they are of
-  IWEBS's own.
+**A claim** names every run input, and for a run's own, where each of its values is among
+the run inputs it posted. The contract makes the header, keeps its hash, which is Raster's
+claim digest, and keeps the digest of the records the claim stated. The claim's id is made
+as before.
 
-The claim's id is made as it is today. The claim digest is held beside it.
-
-**A claim is voided** in one of four ways. Anyone may do it.
+**A claim is voided** in one of three ways, in one call. Anyone may do it.
 
 - **A wiring proof.** One proof of Raster's check program, wrapped for a contract. The
-  contract checks the proof, that it states a fault, and that it names this claim's digest.
-  It does not read which fault.
-- **An input not posted.** A value opened under one of the header's input roots, of an input
-  the procedure does not register, that none of the claim's blobs holds.
-- **An input list not readable.** A stage's checkpoint opened under the header's checkpoints
-  root, and the bytes its input list commits to, which are not a list in the one form a
-  list has.
+  contract checks the proof, that it states a fault, that it names this claim's digest, and
+  that a stage's input list was read by Raster's authorization program. It does not read
+  which fault.
+- **An input list not readable.** A stage's checkpoint opened under the claim's root, and
+  the bytes its input list commits to, which are not a list in the one form a list has.
 - **A record read from another check.** The result stage's checkpoint and its input list, and
   the checkpoint the claim's records name for one of its inputs, whose output is not what
   the list holds for that input.
 
-A contract holds Raster's claim digest and the digest of the claim's stated records. Whoever
-voids a claim presents the header or the records again, and they are held to those.
-
-**A challenge of an output** opens the checkpoint under Raster's root. The rest is as today:
-the trace, the fault proof that dismisses it, and the rule `submitFaultProof` applies.
+**A challenge of an output** opens the checkpoint under Raster's root. The rest is as
+before: the trace, the fault proof that dismisses it, and the rule `submitFaultProof`
+applies.
 
 **A challenge with no proof is not taken.** Raster also lets a challenger dispute a stage's
 wiring with nothing but the claim, which condemns the claim if nobody answers in time. That
@@ -109,78 +120,83 @@ needs a clock, and there is none. A challenger here proves the fault.
 
 Raster's own functions do the work: `check_pipeline` and `check_stage` judge a claim with no
 proof, and `prove_check` proves the first fault. `blockchain/host/src/wiring.rs` gives them a
-fetched claim and nothing else. `iwebs challenge build --submission` prints what they find,
-and with `--prove-wiring` proves it.
+fetched claim, as a contract holds it, and nothing else. `iwebs challenge build --submission`
+prints what they find, and with `--prove-wiring` proves it.
 
 Raster's commands are not used. `cargo raster pipeline audit` reads every stage's output,
 and `pipeline challenge` runs the stages again when the wiring is right. A challenger of a
 posted claim has neither the outputs nor a reason to run anything for this.
 
 IWEBS adds one thing: the proof wrapped for a contract, with RISC Zero's own compression.
-Raster's wrapping takes only a fault proof.
+Raster's wrapping takes only a fault proof. The wrap is RISC Zero's Docker one, as Raster's
+is: the host build takes Raster's `cuda` alone, since all of `risc0-zkvm`'s replaces that
+wrapper with a native one.
 
 ## The adapters
 
 | A contract needs | The adapter |
 | --- | --- |
-| Raster's claim digest from the header's fields | The header's encoding, written in Solidity. `IwebsEncoding.sol` already writes Raster's trace header this way |
-| A checkpoint under the checkpoints root, and a value under an input root | Raster's checkpoint leaf, its input leaf, and its rule for a tree. In place of IWEBS's own leaf and root |
-| That a wiring proof states a fault of this claim | The first words of the check's journal, beside `RasterJournal.sol` |
-| One proof in a call | The wrapping, in `blockchain/host` |
+| Raster's claim digest | `RasterClaim.sol` writes the header's encoding from the procedure and the posted values. `IwebsEncoding.sol` already wrote Raster's trace header this way |
+| A checkpoint under the checkpoints root, and a run input's root | Raster's checkpoint leaf, its input leaf and its rule for a tree, in `RasterClaim.sol`. In place of IWEBS's own leaf and root |
+| That a wiring proof states a fault of this claim | `RasterJournal.readCheck` walks the check's journal |
+| One proof in a call | The wrapping, in `blockchain/host/src/wiring.rs` |
 
 The claims contract pins one more program id when it is deployed: Raster's check program.
 
-## What goes
+## What went, and what is left to go
 
-- The link rules in `blockchain/rules/src/checks/checkpoints.rs`, and their copy in
-  `IwebsClaims.sol`: the program rule, the pinned-value rule, and the earlier-output rule
-  for every input but the one a record is read through.
-- The input rules in the registry and their encodings, in Rust and in Solidity.
+Gone:
+
+- The link rules in `blockchain/rules/src/checks/checkpoints.rs` and their copy in
+  `IwebsClaims.sol`: the program rule, the pinned-value rule, the posted-value rule, and the
+  earlier-output rule for every input but the one a record is read through.
+- The input rules in the registry, in a procedure's id and in the pins, in Rust and in
+  Solidity.
 - IWEBS's own hash of a checkpoint and its own root over them. The checkpoint list stays as
   a file, and its `input_sources` are no longer committed to.
-- The contract pins (`contract_pins.json`). The structure digest and the roots replace them.
-- The replay of a rearranged claim as the way a wiring lie is found
-  (`blockchain/host/src/arrangement.rs`). It stays only if a test still wants it.
 
-What stays of IWEBS's own: `InputManifest.sol`, for the readable rule;
-`blockchain/rules/src/checks/stage_dispute.rs`, which is the rule `submitFaultProof` applies.
+Left, as step 4:
+
+- `challenge build` goes on to run and replay a claim after Raster's checks find it wired
+  wrongly. It should stop at the proof. `blockchain/host/src/arrangement.rs`, which binds
+  every stage to what its checkpoint names, goes with that.
+- IWEBS's own tree in `procedure_definition::encoding`, which nothing calls.
+
+`InputManifest.sol` stays, for the readable rule, and
+`blockchain/rules/src/checks/stage_dispute.rs`, which is the rule `submitFaultProof`
+applies.
 
 ## What it costs
 
-- **A wiring fault needs a proof.** Today a challenger sends one transaction. After, the
+- **A wiring fault needs a proof.** Before, a challenger sent one transaction. Now the
   challenger proves two programs, Raster's authorization program and its check program, and
-  wraps the result, which needs a prover and Docker. On the small test model, with 87
-  checkpoints, finding the fault, proving it and wrapping the proof took 38 seconds, and the
-  proof is 256 bytes. Raster measures the check at about 18.5 million cycles for a pipeline
-  of 1,420 stages. No proof of a real model's claim has been made.
+  wraps the result, which needs a prover and Docker. On the small test models, with 87 and
+  262 checkpoints, finding the fault, proving it and wrapping the proof takes 22 to 42
+  seconds. The proof is 256 bytes, and a contract takes it for about 380,000 gas. Raster
+  measures the check at about 18.5 million cycles for a pipeline of 1,420 stages. No proof
+  of a real model's claim has been made.
+- **A claim costs more to submit.** The small model's claim takes about 1,181,000 gas, and
+  a relay's, with twice the inputs, about 2,300,000.
 - **The adapters follow Raster's encodings.** A change in Raster to the header, a leaf or
   the journal breaks them. `RASTER_REVISION` makes such a change a deliberate step.
-- **Every procedure id changes**, and the contracts are deployed again.
+- **Every procedure id changed**, the contracts are deployed again, and an import's pins are
+  written again (`iwebs claim pins`).
+- **The claims contract is 138 bytes under the size a contract may be.**
 
 ## Steps
 
-Each step ends with every tier passing.
-
-1. **Raster's checks on a fetched claim.** Built. A challenger's build makes Raster's claim
-   from the claim's checkpoints and the pipeline prepared from its posted inputs, and says
-   what Raster's checks find.
+1. **Raster's checks on a fetched claim.** Built.
 2. **The wiring proof, off the blockchains.** Built. This step was the test of the first
-   condition, before a contract is touched. The parity gate makes eight claims that are
+   condition, before a contract was touched. The parity gate makes eight claims that are
    wired wrongly: a program outside the approved set, an input that is not its producer's
    output, one that is not the model's, one that was not posted, and the four values in
    another place. Raster's checks find each at the checkpoint that lies, on both model
    families, and find nothing in the two claims that lie only about an output.
-3. **The contracts.** The registry's new contents, the claim on the header, the four ways a
-   claim is voided, and the adapters. One kept wiring proof for the contracts' own tests, as
-   `fault_proof.json` is kept.
-4. **What goes, goes.**
-
-Steps 1 and 2 change no contract.
-
-**The Groth16 wrap is RISC Zero's Docker one.** The host build turned on all of
-`risc0-zkvm`'s `cuda`, which replaces that wrapper with a native one that needs a component
-this machine does not have. Raster leaves it off and names the provers one by one. The host
-build now takes Raster's `cuda` alone.
+3. **The contracts.** Built. The blockchain tier takes five such claims of the small model
+   and one of a relay through the contracts: each is accepted, Raster's proof of it is made,
+   and the contract voids it on the proof. The contracts' own tests hold a kept proof
+   (`wiring_proof.json`) and the two rules a contract judges itself.
+4. **What is left to go.** Not built.
 
 ## Later: Raster's defence proof
 
@@ -195,5 +211,5 @@ three proofs wrapped as one. It is not part of the steps above.
 - **Two commitments to one output** is as before: Raster's leaf holds both, its wiring check
   reads one and a dispute reads the other.
 - **Short stages** are as before.
-- **A consensus or a relay** has two inferences in one structure, so about twice the inputs
-  in its header. What the header costs a contract on those has to be measured.
+- **No lying claim tests the two kept rules on the blockchains.** They are held by the Rust
+  tests and the contracts' own, and an honest claim is asked every such question.

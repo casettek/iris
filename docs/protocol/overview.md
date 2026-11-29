@@ -141,8 +141,9 @@ A run is a pipeline of stages ([the pipeline](raster-pipeline.md)): the prompt i
 bound and tokenized, each layer runs over each range of tokens, the output is
 checked token by token against the model's own choice, and a last stage states
 the result. A claim commits to one **checkpoint** per stage: which program
-ran, the list of inputs it loaded, which earlier stage each piped input came
-from, and its output.
+ran, the list of inputs it loaded, and its output. Which earlier stage or
+which value each input is supposed to be is the pipeline's **structure**,
+which the procedure pins.
 
 | Where | What |
 | --- | --- |
@@ -181,8 +182,9 @@ the final record.
 | What is wrong | What catches it | How it ends |
 | --- | --- | --- |
 | The claim does not state what its procedure requires, or its data is not posted | The contract, when the claim arrives (`submitClaim`) | The claim is refused |
-| A stage names a program outside the approved set | Anyone, pointing at the checkpoint (`voidClaim`) | The claim is void, in that transaction |
-| A stage names an input that is not an earlier stage's output, a pinned commitment or a posted value | Anyone, pointing at the checkpoint and the input (`voidClaim`) | The claim is void, in that transaction |
+| The claim names a run input it did not post, or other model data than the procedure's | The contract, when the claim arrives: it makes Raster's header of the claim from the procedure and from what was posted | The claim is refused |
+| The stages are wired otherwise than the pipeline: a stage ran another program, or loaded an input that is not the earlier output or the value the structure gives it, or the list of stages is not the pipeline's | Anyone, with a proof of Raster's check program (`voidClaim`) | The claim is void, in that transaction |
+| A stage's input list cannot be read, or a record is read from another check than the result stage read | Anyone, showing the checkpoint (`voidClaim`) | The claim is void, in that transaction |
 | A stage's output is not what its program gives on its inputs | A challenger, replaying that stage and posting the trace (`submitChallenge`) | The challenge stands unless the claimer answers it |
 | A challenge's trace is itself wrong | The claimer, with a Raster fault proof of one window of it (`submitFaultProof`) | The challenge is dismissed |
 

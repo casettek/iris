@@ -85,6 +85,10 @@ pub(crate) enum DevstackCommand {
         /// The `challenge_submission.json` that `challenge post` wrote.
         #[arg(long)]
         challenge: Option<PathBuf>,
+        /// With `faults`: a wiring proof of the claim, as `challenge build
+        /// --prove-wiring` wrote it (`wiring_proof.bin`).
+        #[arg(long = "wiring-proof")]
+        wiring_proof: Option<PathBuf>,
     },
 }
 
@@ -183,6 +187,7 @@ pub(crate) fn run(command: DevstackCommand) -> Result<ExitCode> {
                 specification,
                 submission,
                 challenge,
+                wiring_proof,
             } => {
                 let node = devstack::Node::open()?;
                 let layer = posting::open_layer(None)?;
@@ -203,6 +208,7 @@ pub(crate) fn run(command: DevstackCommand) -> Result<ExitCode> {
                         layer.as_ref(),
                         &specification,
                         &submission,
+                        wiring_proof.as_ref().map(&at).as_deref(),
                     )?,
                 }
                 Ok(ExitCode::SUCCESS)

@@ -15,7 +15,8 @@ use blockchain_rules::availability::{
     AvailabilityProof, BlobContents, PostedBlob, StatedRecords, NAMESPACE_BYTES,
 };
 use blockchain_rules::checks::{
-    ChallengeSubmission, ClaimSubmission, SubmittedConsensus, SubmittedRecord, SubmittedResult,
+    ChallengeSubmission, ClaimSubmission, RasterHeader, SubmittedConsensus, SubmittedRecord,
+    SubmittedResult,
 };
 use blockchain_rules::registry::Procedure;
 use procedure_definition::checkpoint::Checkpoint;
@@ -257,30 +258,6 @@ pub fn programs_encoding(procedure: &Procedure) -> Vec<u8> {
     for program in programs {
         text(&mut out, &program.stage);
         out.extend(hash_field(&program.program_commitment));
-        count(&mut out, program.piped_inputs.len());
-        for input in &program.piped_inputs {
-            text(&mut out, &input.name);
-            count(&mut out, input.producers.len());
-            for producer in &input.producers {
-                text(&mut out, producer);
-            }
-            count(&mut out, input.empty_values.len());
-            for value in &input.empty_values {
-                out.extend(hash_field(value));
-            }
-        }
-        count(&mut out, program.run_inputs.len());
-        for input in &program.run_inputs {
-            text(&mut out, input);
-        }
-        count(&mut out, program.pinned_inputs.len());
-        for input in &program.pinned_inputs {
-            text(&mut out, &input.name);
-            count(&mut out, input.values.len());
-            for value in &input.values {
-                out.extend(hash_field(value));
-            }
-        }
     }
     out
 }
@@ -335,6 +312,14 @@ pub fn procedure_token(procedure: &Procedure) -> Result<Token> {
         Token::text(procedure.procedure_kind.name()),
         Token::text(&procedure.programs.family),
         Token::Bytes(programs_encoding(procedure)),
+        Token::hash(&procedure.structure_digest)?,
+        Token::Array(
+            procedure
+                .inputs
+                .iter()
+                .map(|input| run_input_token(&input.name, input.len, &input.root))
+                .collect::<Result<_>>()?,
+        ),
         Token::Array(models),
         Token::flag(procedure.raw_prompt),
         Token::number(u64::from(procedure.max_new_tokens)),
@@ -385,6 +370,47 @@ pub fn procedure_token(procedure: &Procedure) -> Result<Token> {
             Some(recipe) => Token::hash(recipe)?,
             None => Token::Word([0; 32]),
         },
+    ]))
+}
+
+/// One run input as a procedure registers it: `RunInput` in the contracts.
+fn run_input_token(name: &str, len: u32, root: &str) -> Result<Token> {
+    Ok(Token::Tuple(vec![
+        Token::text(name),
+        Token::number(u64::from(len)),
+        Token::hash(root)?,
+    ]))
+}
+
+/// What a claim states towards Raster's header. A contract is given each
+/// value of a run's own input as its place among the run inputs the claim
+/// posted, in the order its blobs state them, so a value that was not posted
+/// cannot be stated at all. One that was not is sent as the place after the
+/// last, which no posted value has: the contract refuses the claim there.
+fn raster_header_token(raster: &RasterHeader, posted: &[String]) -> Result<Token> {
+    let inputs = raster
+        .inputs
+        .iter()
+        .map(|input| {
+            let places = input
+                .values
+                .iter()
+                .map(|value| {
+                    let place = posted
+                        .iter()
+                        .position(|held| held == value)
+                        .unwrap_or(posted.len());
+                    Token::number(place as u64)
+                })
+                .collect();
+            Token::Tuple(vec![Token::text(&input.name), Token::Array(places)])
+        })
+        .collect();
+    Ok(Token::Tuple(vec![
+        Token::Array(inputs),
+        Token::number(u64::from(raster.result_stage)),
+        Token::hash(&raster.result_payload)?,
+        Token::hash(&raster.result_structural)?,
     ]))
 }
 
@@ -679,6 +705,7 @@ pub fn claim_token(submission: &ClaimSubmission) -> Result<Token> {
         consensus_token(submission.consensus.as_ref()),
         Token::number(u64::from(submission.checkpoint_count)),
         Token::hash(&submission.checkpoints_root)?,
+        raster_header_token(&submission.raster, &submission.posted_run_inputs())?,
         stated_token(stated)?,
         blobs_token(&submission.availability)?,
     ]))
@@ -695,7 +722,6 @@ fn checkpoint_token(checkpoint: &Checkpoint) -> Result<Token> {
         Token::text(&checkpoint.stage),
         Token::hash(&checkpoint.program_commitment)?,
         Token::hash(&checkpoint.input_commitment)?,
-        named_positions(&checkpoint.input_sources),
         Token::hash(&checkpoint.output_commitment)?,
         Token::hash(&checkpoint.output_sha256)?,
     ]))
@@ -763,57 +789,104 @@ pub fn trace_header_token(
 }
 
 // ---------------------------------------------------------------------------
-// A fault pointed at, with no replay
+// A fault shown, with no replay
 // ---------------------------------------------------------------------------
 
-/// What is asked of where a stage's input comes from: the input, the bytes
-/// of the input list the stage's checkpoint commits to, the checkpoint that
-/// checkpoint names as the input's producer, when it names one, with the
-/// path that opens it, and the commitment of every run input the claim
-/// posted.
-pub struct InputQuestion<'a> {
-    pub input: &'a str,
-    pub input_manifest: &'a [u8],
-    pub producer: Option<(&'a Checkpoint, &'a [String])>,
-    pub posted: &'a [String],
+/// A fault of a claim and what shows it: `ShownFault` in the contracts.
+pub enum Shown<'a> {
+    /// A proof of Raster's check program: its journal as RISC Zero wrote it,
+    /// and the Groth16 seal as RISC Zero's verifier takes it.
+    Wiring { journal: &'a [u8], seal: &'a [u8] },
+    /// The claim's checkpoint at a stage, with the path that opens it, and
+    /// the bytes of the input list it commits to.
+    UnreadableInputs {
+        stage: u32,
+        checkpoint: &'a Checkpoint,
+        path: &'a [String],
+        input_manifest: &'a [u8],
+    },
+    /// The records the claim stated, its last checkpoint opened with its
+    /// input list, the input of it a record is read through, and the
+    /// checkpoint the records name for that input, opened.
+    NotTheReadCheck {
+        stated: &'a StatedRecords,
+        result: &'a Checkpoint,
+        path: &'a [String],
+        input_manifest: &'a [u8],
+        input: &'a str,
+        producer: &'a Checkpoint,
+        producer_path: &'a [String],
+    },
 }
 
-/// A checkpoint that is not one the procedure allows, as
-/// `IwebsClaims.voidClaim` takes it: the claim's own checkpoint at a stage,
-/// with the path that opens it, and what is asked of it. With no question of
-/// an input, the question is the stage's program.
-pub fn checkpoint_fault_token(
-    claim_id: &[u8; 32],
-    stage: u32,
-    checkpoint: &Checkpoint,
-    path: &[String],
-    question: Option<&InputQuestion>,
-) -> Result<Token> {
-    let no_checkpoint = || {
-        Token::Tuple(vec![
-            Token::text(""),
-            Token::Word([0; 32]),
-            Token::Word([0; 32]),
-            Token::Array(Vec::new()),
-            Token::Word([0; 32]),
-            Token::Word([0; 32]),
-        ])
+impl Shown<'_> {
+    /// The fault's place in `IwebsClaims.ClaimFault`:
+    /// [`blockchain_rules::checks::CLAIM_FAULTS`].
+    fn fault(&self) -> u64 {
+        match self {
+            Self::Wiring { .. } => 1,
+            Self::UnreadableInputs { .. } => 2,
+            Self::NotTheReadCheck { .. } => 3,
+        }
+    }
+}
+
+/// A fault of a claim, shown, as `IwebsClaims.voidClaim` takes it. The
+/// fields a fault does not use are sent empty.
+pub fn shown_fault_token(claim_id: &[u8; 32], shown: &Shown) -> Result<Token> {
+    let no_checkpoint = Checkpoint {
+        program_commitment: "00".repeat(32),
+        input_commitment: "00".repeat(32),
+        output_commitment: "00".repeat(32),
+        output_sha256: "00".repeat(32),
+        ..Checkpoint::default()
     };
-    let (has_producer, producer, producer_path) = match question.and_then(|asked| asked.producer) {
-        Some((producer, path)) => (true, checkpoint_token(producer)?, hashes_token(path)?),
-        None => (false, no_checkpoint(), Token::Array(Vec::new())),
+    let none: &[String] = &[];
+    let (journal, seal): (&[u8], &[u8]) = match shown {
+        Shown::Wiring { journal, seal } => (journal, seal),
+        _ => (&[], &[]),
+    };
+    let (stage, checkpoint, path, manifest): (u32, &Checkpoint, &[String], &[u8]) = match shown {
+        Shown::UnreadableInputs {
+            stage,
+            checkpoint,
+            path,
+            input_manifest,
+        } => (*stage, checkpoint, path, input_manifest),
+        Shown::NotTheReadCheck {
+            result,
+            path,
+            input_manifest,
+            ..
+        } => (0, result, path, input_manifest),
+        _ => (0, &no_checkpoint, none, &[]),
+    };
+    let (stated, producer, producer_path) = match shown {
+        Shown::NotTheReadCheck {
+            stated,
+            producer,
+            producer_path,
+            ..
+        } => (Some(*stated), *producer, *producer_path),
+        _ => (None, &no_checkpoint, none),
+    };
+    let input = match shown {
+        Shown::NotTheReadCheck { input, .. } => input,
+        _ => "",
     };
     Ok(Token::Tuple(vec![
         Token::Word(*claim_id),
+        Token::number(shown.fault()),
+        Token::Bytes(journal.to_vec()),
+        Token::Bytes(seal.to_vec()),
         Token::number(u64::from(stage)),
         checkpoint_token(checkpoint)?,
         hashes_token(path)?,
-        Token::text(question.map_or("", |asked| asked.input)),
-        Token::Bytes(question.map_or(Vec::new(), |asked| asked.input_manifest.to_vec())),
-        Token::flag(has_producer),
-        producer,
-        producer_path,
-        hashes_token(question.map_or(&[], |asked| asked.posted))?,
+        Token::Bytes(manifest.to_vec()),
+        stated_token(stated)?,
+        Token::text(input),
+        checkpoint_token(producer)?,
+        hashes_token(producer_path)?,
     ]))
 }
 
@@ -918,9 +991,152 @@ pub fn read_fault_journal(journal: &[u8]) -> Option<Option<FaultVerdict>> {
     }))
 }
 
+/// What a contract reads from a wiring proof's journal:
+/// `RasterJournal.readCheck`, byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckVerdict {
+    pub claim_digest: [u8; 32],
+    pub structure_digest: [u8; 32],
+    /// The program a stage's input list was read by, when one was read.
+    pub authorization_image_id: Option<[u8; 32]>,
+}
+
+/// Read a check journal's bytes as `RasterJournal.readCheck` does: `None` for
+/// bytes that are not one (the contract's `MalformedJournal`), `Some(None)`
+/// for a journal that states no fault, and the fields otherwise. Which fault
+/// it states is walked past and not read.
+///
+/// The layout is the check program's. `iwebs evm wiring-proof` checks this
+/// reading against the decoded journal every time it writes a call.
+pub fn read_check_journal(journal: &[u8]) -> Option<Option<CheckVerdict>> {
+    if journal.len() % 4 != 0 {
+        return None;
+    }
+    let mut words = journal
+        .chunks(4)
+        .map(|word| u32::from_le_bytes(word.try_into().expect("a word is 4 bytes")));
+    fn hash(words: &mut impl Iterator<Item = u32>) -> Option<[u8; 32]> {
+        let mut bytes = [0; 32];
+        for byte in &mut bytes {
+            *byte = u8::try_from(words.next()?).ok()?;
+        }
+        Some(bytes)
+    }
+    match words.next()? {
+        0 => return Some(None),
+        1 => {}
+        _ => return None,
+    }
+    let claim_digest = hash(&mut words)?;
+    let structure_digest = hash(&mut words)?;
+    match words.next()? {
+        0 => {
+            words.next()?;
+        }
+        1 => {
+            words.next()?;
+            let length = words.next()? as usize;
+            for _ in 0..length.div_ceil(4) {
+                words.next()?;
+            }
+        }
+        2 => match words.next()? {
+            0 => {}
+            1 => {
+                words.next()?;
+            }
+            _ => return None,
+        },
+        3 => {}
+        _ => return None,
+    }
+    let authorization_image_id = match words.next()? {
+        0 => None,
+        1 => {
+            if words.next()? != 32 {
+                return None;
+            }
+            Some(hash(&mut words)?)
+        }
+        _ => return None,
+    };
+    if words.next().is_some() {
+        return None;
+    }
+    Some(Some(CheckVerdict {
+        claim_digest,
+        structure_digest,
+        authorization_image_id,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_journal_is_read_as_the_check_program_writes_it() {
+        use raster_core::pipeline_structure::challenge::{
+            CheckJournal, ConsistencyJournal, PipelineFaultJournal,
+        };
+        use raster_core::pipeline_structure::checks::{PipelineFaultKind, Scope};
+
+        let bytes = |journal: &CheckJournal| -> Vec<u8> {
+            risc0_zkvm::serde::to_vec(journal)
+                .unwrap()
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect()
+        };
+        let authorization = Some(vec![0xa5; 32]);
+        for (fault, authorization_image_id) in [
+            (PipelineFaultKind::Identity { stage: 7 }, None),
+            (
+                PipelineFaultKind::Input {
+                    stage: 300,
+                    parameter: String::from("bound"),
+                },
+                authorization.clone(),
+            ),
+            (
+                PipelineFaultKind::Input {
+                    stage: 1,
+                    parameter: String::from("activation"),
+                },
+                authorization.clone(),
+            ),
+            (PipelineFaultKind::Layout { repeat: None }, None),
+            (PipelineFaultKind::Layout { repeat: Some(3) }, authorization),
+            (PipelineFaultKind::Result, None),
+        ] {
+            let journal = bytes(&CheckJournal::Fault(PipelineFaultJournal {
+                claim_digest: [0x47; 32],
+                structure_digest: [0xea; 32],
+                fault,
+                authorization_image_id: authorization_image_id.clone(),
+            }));
+            assert_eq!(
+                read_check_journal(&journal),
+                Some(Some(CheckVerdict {
+                    claim_digest: [0x47; 32],
+                    structure_digest: [0xea; 32],
+                    authorization_image_id: authorization_image_id.map(|id| [id[0]; 32]),
+                }))
+            );
+            // Cut short, or with something after it, it is no journal.
+            assert_eq!(read_check_journal(&journal[..journal.len() - 4]), None);
+            assert_eq!(read_check_journal(&[journal, vec![0; 4]].concat()), None);
+        }
+        // A journal that states no fault says so and nothing else.
+        let consistent = bytes(&CheckJournal::Consistent(ConsistencyJournal {
+            claim_digest: [0x47; 32],
+            structure_digest: [0xea; 32],
+            scope: Scope::Pipeline,
+            authorization_image_id: None,
+        }));
+        assert_eq!(read_check_journal(&consistent), Some(None));
+        assert_eq!(read_check_journal(&[]), None);
+    }
 
     #[test]
     fn keccak_is_the_evms() {

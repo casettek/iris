@@ -19,6 +19,22 @@ struct FaultVerdict {
     bytes32 refutedTrace;
 }
 
+/// What a proof of Raster's check program says, read from its journal
+/// (`raster_core::pipeline_structure::challenge::CheckJournal`).
+struct CheckVerdict {
+    /// The journal states a fault of a claim. The fields below are read only
+    /// then.
+    bool fault;
+    /// The digest of the claim's header.
+    bytes32 claimDigest;
+    /// The structure the claim was held to: the one its header names.
+    bytes32 structureDigest;
+    /// Whether a stage's input list was read to find the fault, and the
+    /// program it was read by.
+    bool authorized;
+    bytes32 authorizationImageId;
+}
+
 /// Reads a `TransitionJournal` as RISC Zero wrote it. Its encoding is a run
 /// of little-endian 32-bit words, in field order:
 ///
@@ -74,6 +90,70 @@ library RasterJournal {
         (verdict.inputManifest, at) = _hash(journal, at);
         (verdict.program, at) = _hash(journal, at);
         (verdict.refutedTrace, at) = _hash(journal, at);
+    }
+
+    /// Reads a `CheckJournal`. Its encoding is the same run of words:
+    ///
+    /// ```text
+    /// the journal            0 is `Consistent`, 1 is `Fault`
+    /// claim_digest           32 words, one byte each
+    /// structure_digest       32 words, one byte each
+    /// fault                  the kind in one word, then what it holds:
+    ///                          0, a stage: one word
+    ///                          1, a stage and an input: one word, then bytes
+    ///                          2, a count, when it names one: one word, or two
+    ///                          3, the result: nothing
+    /// authorization_image_id 0, or 1 and a list of 32 one-byte words
+    /// ```
+    ///
+    /// Which fault it states is not read: any of them voids the claim. The
+    /// whole journal is walked, so bytes that are not one are refused.
+    function readCheck(bytes memory journal) public pure returns (CheckVerdict memory verdict) {
+        (uint256 variant, uint256 at) = _word(journal, 0);
+        if (variant == 0) return verdict;
+        if (variant != 1) revert MalformedJournal();
+        verdict.fault = true;
+        (verdict.claimDigest, at) = _byteWords(journal, at);
+        (verdict.structureDigest, at) = _byteWords(journal, at);
+        uint256 kind;
+        (kind, at) = _word(journal, at);
+        if (kind == 0) {
+            (, at) = _word(journal, at);
+        } else if (kind == 1) {
+            (, at) = _word(journal, at);
+            (, at) = _bytes(journal, at);
+        } else if (kind == 2) {
+            uint256 named;
+            (named, at) = _word(journal, at);
+            if (named > 1) revert MalformedJournal();
+            if (named == 1) (, at) = _word(journal, at);
+        } else if (kind != 3) {
+            revert MalformedJournal();
+        }
+        uint256 authorized;
+        (authorized, at) = _word(journal, at);
+        if (authorized > 1) revert MalformedJournal();
+        if (authorized == 1) {
+            uint256 length;
+            (length, at) = _word(journal, at);
+            if (length != 32) revert MalformedJournal();
+            verdict.authorized = true;
+            (verdict.authorizationImageId, at) = _byteWords(journal, at);
+        }
+        if (at != journal.length) revert MalformedJournal();
+    }
+
+    /// A 32-byte hash written as 32 words of one byte each.
+    function _byteWords(bytes memory journal, uint256 at) private pure returns (bytes32 value, uint256 next) {
+        uint256 packed;
+        next = at;
+        for (uint256 i = 0; i < 32; i++) {
+            uint256 word;
+            (word, next) = _word(journal, next);
+            if (word > 0xff) revert MalformedJournal();
+            packed = (packed << 8) | word;
+        }
+        value = bytes32(packed);
     }
 
     function _frontier(bytes memory journal, uint256 at) private pure returns (uint256) {

@@ -88,7 +88,7 @@ The manifests are posted because a lying claimer's cannot be made by anyone
 else. An honest claimer's are the ones a challenger makes. But a claimer could
 state a checkpoint over a manifest it never reveals, and then that stage could
 be neither replayed, since a replay runs on the inputs the manifest names, nor
-held to its producers, since the link comparison reads the manifest. One
+held to the pipeline's structure, since Raster's checks read the manifest. One
 withheld manifest would put a claim beyond every dispute.
 
 Every blob names the **address it was posted for**: the claimer's, which the

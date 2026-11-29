@@ -11,3 +11,6 @@ procedure-definition = { path = "../../procedure/definition" }
 raster-core = { path = "../../../raster/crates/raster-core" }
 sha2 = "0.10"
 source-phase = { path = "../../phases/source" }
+
+[dev-dependencies]
+risc0-zkvm = { version = "3.0", default-features = false, features = ["std"] }

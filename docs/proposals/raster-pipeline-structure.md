@@ -47,9 +47,9 @@ What Raster's second change is, in short:
 | --- | --- | --- |
 | The template a run fills in: counts, `@LAST_PROMPT_RANGE@`, files under the run placeholder | A locked manifest and an inputs file | Replaced (step 1) |
 | Absolute paths in an import's `Raster.toml` | None: the structure holds no paths | Out of the stages (step 1). They are in the `[input.<name>]` tables an import lists its files in, so moving the repository still needs an import |
-| Contract pins: each program's piped, pinned and run inputs, read off the template | The structure digest, and a root per run input | Kept |
-| `checkpoint_list.json`, `checkpoints.txt`, the checkpoints root | The claim's header and its checkpoint leaves | Kept |
-| `check_link`, the five faults of `voidClaim`, the replay of a claim as it is arranged | The `Identity`, `Input`, `Layout` and `Result` checks | Kept |
+| Contract pins: each program's piped, pinned and run inputs, read off the template | The structure digest, and a root per run input | Kept here. Replaced since ([adapters](raster-claim-adapters.md)) |
+| `checkpoint_list.json`, `checkpoints.txt`, the checkpoints root | The claim's header and its checkpoint leaves | Kept here. The root and the leaves are Raster's since |
+| `check_link`, the five faults of `voidClaim`, the replay of a claim as it is arranged | The `Identity`, `Input`, `Layout` and `Result` checks | Kept here. Replaced since, but for the replay |
 | `dispute_commitment`: a one-stage commitment made so Raster's `defend` can judge a checkpoint | `PipelineChallenge::Stage` with an opened checkpoint | Kept, with IWEBS's own copy of the stage challenge and its defence rule (step 1) |
 
 ## Step 0: risc0 3.1.0

@@ -385,20 +385,19 @@ fn a_consensus_claim_states_each_record_of_its_own_last_check() {
     other.results.consensus = None;
     assert_eq!(check(&other), Err(SubmissionRejection::AnotherStatedResult));
 
-    // Every stage names an approved program, and the result stage's two
-    // checks are earlier checks' outputs.
+    // Every stage names an approved program, and the two checks the
+    // records name are the ones the result stage read.
     assert_eq!(first_unapproved_stage(&programs, &claim.list), None);
     for (input, producer) in [("first", 2), ("second", 5)] {
         assert_eq!(
-            opened.check_link(
-                &programs,
-                6,
+            opened.check_read_check(
+                &honest,
                 last,
                 &claim.manifests[6],
                 input,
-                Some(&claim.list.checkpoints[producer]),
+                &claim.list.checkpoints[producer],
             ),
-            Ok(LinkCheck::Linked)
+            Ok(None)
         );
     }
     // A consensus claim that ends in the single procedure kind's result program
@@ -425,7 +424,7 @@ fn a_submission_names_its_procedure_kind() {
     );
     let written = serde_json::to_value(&submission).unwrap();
     assert_eq!(written["procedure_kind"], "verify-single");
-    assert_eq!(written["version"], 8);
+    assert_eq!(written["version"], 9);
 
     // A submission that names no procedure kind, or one that does not exist, is
     // not a submission.

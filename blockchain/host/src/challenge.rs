@@ -103,6 +103,7 @@ pub fn build_challenge(options: ChallengeBuildOptions) -> Result<ChallengeBuildR
         ChallengeInput::Posted { submission_path } => Some(arrange_posted_claim(
             &manifest_path,
             submission_path,
+            &options.specification_path,
             &claimed_input,
             options.prove_wiring,
         )?),
@@ -319,6 +320,7 @@ struct PostedClaim {
 fn arrange_posted_claim(
     run_manifest_path: &Path,
     submission_path: &Path,
+    specification_path: &Path,
     claimed: &ClaimedInput,
     prove_wiring: bool,
 ) -> Result<PostedClaim> {
@@ -332,7 +334,14 @@ fn arrange_posted_claim(
         claim_dir.display(),
         claimed.hashes_path.display()
     );
-    judge_wiring(run_manifest_path, &list, claim_dir, prove_wiring)?;
+    judge_wiring(
+        run_manifest_path,
+        submission_path,
+        specification_path,
+        &list,
+        claim_dir,
+        prove_wiring,
+    )?;
     let arranged = crate::arrangement::arrange(run_manifest_path, &list, claim_dir)?;
     for found in &arranged.rearranged {
         println!(
@@ -365,13 +374,18 @@ pub const WIRING_PROOF_JSON: &str = "wiring_proof.json";
 /// run's manifest.
 fn judge_wiring(
     run_manifest_path: &Path,
+    submission_path: &Path,
+    specification_path: &Path,
     list: &CheckpointList,
     claim_dir: &Path,
     prove: bool,
 ) -> Result<()> {
     use crate::wiring::{Found, Wiring};
 
-    let wiring = Wiring::read(run_manifest_path, list, claim_dir)?;
+    let submission: blockchain_rules::checks::ClaimSubmission =
+        procedure_definition::read_json(submission_path)?;
+    let procedure = crate::claim_check::spec_procedure(specification_path, None)?;
+    let wiring = Wiring::read(run_manifest_path, &submission, &procedure, list, claim_dir)?;
     let Some(found) = wiring.first()? else {
         println!("wiring: no fault");
         return Ok(());

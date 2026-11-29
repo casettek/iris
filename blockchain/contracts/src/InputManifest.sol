@@ -25,8 +25,12 @@ pragma solidity ^0.8.28;
 /// entries in ascending order of their names' bytes with none repeated, the
 /// three fields in that order, and nothing after the closing brace. An empty
 /// list is `{}`. Every name and field is plain text: printable ASCII with no
-/// quote and no backslash, so nothing is escaped. Anything else is not a
-/// list, and a claim whose stage commits to such bytes is void.
+/// quote and no backslash, so nothing is escaped. Every entry is a SHA-256
+/// commitment in an encoding Raster has (`"type": "sha256"`, and `"encoding"`
+/// one of `postcard` and `raster`): Raster's authorization program stops on
+/// any other, and its proofs begin from that program reading the list.
+/// Anything else is not a list, and a claim whose stage commits to such bytes
+/// is void: `readable_input_manifest` in `blockchain_rules::checks`.
 ///
 /// Deployed by itself and linked into the claims contract, which is near the
 /// size a contract may be.
@@ -65,12 +69,15 @@ library InputManifest {
             }
             (ok, at) = _literal(manifest, at, ',\n    "encoding": "');
             if (!ok) return (false, false, "");
-            (ok,, at) = _plain(manifest, at);
-            if (!ok) return (false, false, "");
+            (ok, value, at) = _plain(manifest, at);
+            bytes32 encoding = keccak256(value);
+            if (!ok || (encoding != keccak256("postcard") && encoding != keccak256("raster"))) {
+                return (false, false, "");
+            }
             (ok, at) = _literal(manifest, at, ',\n    "type": "');
             if (!ok) return (false, false, "");
-            (ok,, at) = _plain(manifest, at);
-            if (!ok) return (false, false, "");
+            (ok, value, at) = _plain(manifest, at);
+            if (!ok || keccak256(value) != keccak256("sha256")) return (false, false, "");
             (ok, at) = _literal(manifest, at, "\n  }");
             if (!ok) return (false, false, "");
             if (at + 2 == manifest.length && manifest[at] == "\n" && manifest[at + 1] == "}") {

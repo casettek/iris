@@ -1,8 +1,9 @@
 //! The procedures runs are made of, each named by its id.
 //!
-//! A procedure is everything a run is held to: the procedure kind and its
-//! approved stage programs, the model of each inference, the parameters, and
-//! what it requires of the run's source and result. Its id is a hash over
+//! A procedure is everything a run is held to: the procedure kind, its
+//! approved stage programs and the structure they are wired as, the model of
+//! each inference and the inputs its import gives, the parameters, and what
+//! it requires of the run's source and result. Its id is a hash over
 //! all of it, so two parties that name one id have agreed to one procedure,
 //! with a blockchain or without one.
 //!
@@ -24,12 +25,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::Encoder;
 use crate::pins::{
-    ContractPins, ModelPins, ProgramPins, RequiredOrigin, RequiredParameters, RequiredSource,
+    ContractPins, ModelPins, PinnedInput, ProgramPins, RequiredOrigin, RequiredParameters,
+    RequiredSource,
 };
 use crate::procedure_kind::ProcedureKind;
 
-pub const PROCEDURE_VERSION: u32 = 4;
-pub const REGISTRY_VERSION: u32 = 4;
+pub const PROCEDURE_VERSION: u32 = 5;
+pub const REGISTRY_VERSION: u32 = 5;
 
 /// How a procedure arranges its inferences into its result: what a contract
 /// reads of the procedure kind, in place of its name.
@@ -87,6 +89,11 @@ pub struct Procedure {
     /// is a label.
     pub arrangement: Arrangement,
     pub programs: ProgramPins,
+    /// Raster's digest of the pipeline's structure
+    /// ([`crate::pins::pipeline_wiring`]).
+    pub structure_digest: String,
+    /// The run inputs an import gives.
+    pub inputs: Vec<PinnedInput>,
     /// One model per inference, in the order the procedure kind runs them.
     pub models: Vec<ModelPins>,
     pub raw_prompt: bool,
@@ -104,12 +111,21 @@ pub struct Procedure {
 }
 
 impl Procedure {
-    pub fn of(pins: ContractPins, required: RequiredParameters, origin: RequiredOrigin) -> Self {
+    /// `wiring` is [`crate::pins::pipeline_wiring`] of the procedure's
+    /// pipeline, which depends on whether the procedure requires a source.
+    pub fn of(
+        pins: ContractPins,
+        required: RequiredParameters,
+        origin: RequiredOrigin,
+        wiring: (String, Vec<PinnedInput>),
+    ) -> Self {
         Self {
             version: PROCEDURE_VERSION,
             procedure_kind: pins.procedure_kind,
             arrangement: Arrangement::of(pins.procedure_kind),
             programs: pins.programs,
+            structure_digest: wiring.0,
+            inputs: wiring.1,
             models: pins.models,
             raw_prompt: required.raw_prompt,
             max_new_tokens: required.max_new_tokens,
@@ -124,7 +140,7 @@ impl Procedure {
     /// (`crate::encoding`). Every field is hashed in the order it is
     /// declared, each list after its count.
     pub fn id(&self) -> String {
-        let mut encoder = Encoder::new(b"iris/procedure/v4\0");
+        let mut encoder = Encoder::new(b"iris/procedure/v5\0");
         encoder
             .number(self.version)
             .text(self.procedure_kind.name())
@@ -133,29 +149,16 @@ impl Procedure {
         for program in &self.programs.stage_programs {
             encoder
                 .text(&program.stage)
-                .hash(&program.program_commitment)
-                .count(program.piped_inputs.len());
-            for input in &program.piped_inputs {
-                encoder.text(&input.name).count(input.producers.len());
-                for producer in &input.producers {
-                    encoder.text(producer);
-                }
-                encoder.count(input.empty_values.len());
-                for value in &input.empty_values {
-                    encoder.hash(value);
-                }
-            }
-            encoder.count(program.run_inputs.len());
-            for input in &program.run_inputs {
-                encoder.text(input);
-            }
-            encoder.count(program.pinned_inputs.len());
-            for input in &program.pinned_inputs {
-                encoder.text(&input.name).count(input.values.len());
-                for value in &input.values {
-                    encoder.hash(value);
-                }
-            }
+                .hash(&program.program_commitment);
+        }
+        encoder
+            .hash(&self.structure_digest)
+            .count(self.inputs.len());
+        for input in &self.inputs {
+            encoder
+                .text(&input.name)
+                .number(input.len)
+                .hash(&input.root);
         }
         encoder.count(self.models.len());
         for model in &self.models {
@@ -314,6 +317,8 @@ mod tests {
                 family: String::from("gemma-dense"),
                 stage_programs: Vec::new(),
             },
+            structure_digest: "5d".repeat(32),
+            inputs: Vec::new(),
             models: Vec::new(),
             raw_prompt: false,
             max_new_tokens,

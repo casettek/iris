@@ -117,7 +117,11 @@ posts the challenger's trace of the stage (`kind: "trace_body"`).
 The numbers above are a one-token claim of Gemma 4 E4B: 174 checkpoints. The
 input manifests are over half of it, and the run's inputs are 187 bytes. On
 the local blockchains that claim took about 1,074,000 gas to submit, and a
-challenge of it, with a 38 KB trace posted, about 278,000.
+challenge of it, with a 38 KB trace posted, about 278,000. Both were measured
+before a contract made Raster's header of a claim. With the header, the small
+test model's claim of 87 checkpoints and 24 run inputs takes about 1,181,000
+gas to submit, and a relay's of 262 checkpoints and 49 run inputs about
+2,300,000.
 
 ## The contracts
 
@@ -129,6 +133,12 @@ Four contracts, in [`blockchain/contracts/src`](../../blockchain/contracts/src):
 | `DataRootOracle` | Each Celestia block's data root and time, by height | `post(height, dataRoot, time)`, by the relayer |
 | `IwebsClaims` | Each accepted claim, whether a challenger showed it void, each admitted challenge, and whether a fault proof dismissed it | `submitClaim(bytes)`, `voidClaim(bytes)`, `submitChallenge(bytes)`, `submitFaultProof(bytes)` |
 | `RasterVerifier` | Nothing: RISC Zero's verifier of a Groth16 proof | `verify(seal, imageId, journalDigest)`, called by `IwebsClaims` |
+
+Three libraries are deployed beside them and linked into `IwebsClaims`, whose
+own code is near the size a contract may be: `RasterClaim` writes Raster's
+header, its leaves and its tree as Raster does, `RasterJournal` reads the
+journals of Raster's proof programs, and `InputManifest` reads a stage's input
+list.
 
 Each entry point takes one `bytes` argument, the ABI encoding of one struct
 (`IwebsTypes.sol`), and decodes it itself. IWEBS writes that encoding
@@ -161,10 +171,16 @@ rejection it is.
    give the submitted text; so is the agreement.
 4. Every blob is under a root the oracle holds, stays retrievable through the
    challenge period, carries the attester's signature, and names the claimer.
-   Together they hold the claim's checkpoint list. The contract keeps one
-   hash of the commitments of the run inputs they hold.
+   Together they hold the claim's checkpoint list.
 5. The records and results the blobs' proofs state are the ones the claim
-   submits.
+   submits. The contract keeps their digest.
+6. Raster's header of the claim is made (`RasterClaim.claimDigest`): of the
+   procedure's structure, with each input the procedure registers as the
+   procedure states it, and each other input over the values the claim names
+   among the run inputs its blobs hold. A claim that names its inputs out of
+   order, gives values for an input the procedure registers, leaves one of
+   those out, or names a value it did not post makes no header and is refused.
+   The contract keeps the header's hash, which is Raster's claim digest.
 
 The contract recomputes every hash these checks compare: the statement, the
 source record's digest, the forms and their result, the stated records.
@@ -172,56 +188,66 @@ source record's digest, the forms and their result, the stated records.
 ### The ways to challenge a claim
 
 [How IWEBS works](../protocol/overview.md#what-catches-each-way-a-claim-can-be-wrong) has
-the table: a claim that names an unapproved program or an input nobody else
-holds is void on the spot (`voidClaim`), and a claim whose stage output is
-wrong is challenged with a replay (`submitChallenge`), which the claimer can
-answer with a fault proof (`submitFaultProof`). The sections below say what
-each call checks.
+the table: a claim whose stages are wired otherwise than its pipeline, whose
+input list cannot be read, or whose record is read from another check is void
+on the spot (`voidClaim`), and a claim whose stage output is wrong is
+challenged with a replay (`submitChallenge`), which the claimer can answer
+with a fault proof (`submitFaultProof`). The sections below say what each
+call checks.
 
+A challenger of a fetched claim first holds it to the pipeline's structure
+with Raster's checks, with nothing run: `iwebs challenge build --submission
+<fetched>/claim_submission.json --specification <file>` prints what they find,
+and with `--prove-wiring` proves it and wraps the proof
+([challenge build](../workflows/challenge-build.md#from-a-posted-claim)).
 `iwebs claim audit --submission <fetched>/claim_submission.json --specification <file>`
-asks these of every checkpoint of a claim and every input its program has,
-from its files and the procedure alone, with nothing run. A challenger does this first. With
-`--calls <file>` it writes every call a contract can be asked, each with what
-the contract is expected to answer, and the ones that point at a fault are
-the ones to send (`iwebs test devstack submit fault --calls <file> --call <n>`).
+asks what a contract judges itself, of every checkpoint's input list and of
+every record, and with `--wiring-proof <wiring_proof.bin>` whether that proof
+is of this claim. With `--calls <file>` it writes every call a contract can
+be asked, each with what the contract is expected to answer, and the ones
+that show a fault are the ones to send
+(`iwebs test devstack submit fault --calls <file> --call <n>`).
 
 ### What `voidClaim` checks
 
-The call takes the claim's own checkpoint at a stage, opened against the
-claim's checkpoint root as a challenge opens it, and one question about it.
-Nothing in it is the challenger's word. It reverts with `NoFault` when the
-checkpoint is as it should be, and otherwise the claim is void of one of five
-faults.
+The call takes a fault and what shows it (`ShownFault`). Nothing in it is the
+challenger's word. It reverts with `NoFault` when the claim is as it should be
+there, and otherwise the claim is void of one of three faults.
 
-With no input named, the question is the stage's program. It must be one the
-claim's procedure approves, or the claim is void (`UnapprovedProgram`).
+**`Wiring`: a proof of Raster's check program.** The caller gives the proof's
+journal and its Groth16 seal.
 
-With an input named, the question is where that input comes from. The caller
-gives the bytes of the stage's input list, which the checkpoint commits to by
-hash, and the checkpoint the stage's own checkpoint names as the input's
-producer. The checks and their order are `CheckpointHashes::check_link`'s:
+1. The journal states a fault (`NotAFaultVerdict` otherwise), and names the
+   claim digest the contract kept when the claim arrived (`AnotherClaim`).
+   That digest is of a header the contract made of the procedure's structure,
+   and the check program holds a claim to the structure its header names, so
+   the proof is of that structure.
+2. Where the journal names the program a stage's input list was read by, it
+   is Raster's authorization program, which the contract pins
+   (`AuthorizationImageIdMismatch`).
+3. RISC Zero's verifier takes the seal for Raster's check program, which the
+   contract pins, and this journal (`ProofNotVerified`).
 
-1. The list is the one the checkpoint commits to, the stage's program is
-   approved, and the input is one the procedure lists for that program.
-   Otherwise the call reverts: it is not this question's to judge.
-2. The list is in its one canonical form and holds the input, or the claim
-   is void (`UnreadableInputs`).
-3. An input the program is given from fixed data holds a commitment the
-   procedure pins for it, or the claim is void (`NotAPinnedValue`).
-4. An input the run gives holds the commitment of a value the claim posted,
-   or the claim is void (`NotAPostedValue`). For that the caller presents the
-   commitments of every run input the claim posted, which the contract holds
-   to the hash it kept when the claim arrived (`NotThePostedInputs`). An
-   input that may be either, such as the claimed ids, which are a pinned
-   empty value in a prompt range, is held by either.
-5. An input from an earlier stage holds an empty value the procedure
-   allows, or the output commitment of the checkpoint its own checkpoint
-   names as the producer, which must be an earlier one whose program may
-   produce this input. Otherwise the claim is void (`NotAnEarlierOutput`).
+Which fault the proof states is not read: a stage that ran another program, a
+stage that loaded an input from somewhere other than the structure says, a
+list of stages that is not the pipeline's, or a result that is not the result
+stage's output. `RasterJournal.readCheck` walks the journal past it.
 
-`iwebs claim audit` says more than the contract records: for an input that is
-not an earlier output, whether no producer was named, it was not earlier, it
-was of the wrong kind, or it produced something else.
+**`UnreadableInputs`: an input list that cannot be read.** The caller gives the
+claim's checkpoint at a stage, opened against the claim's checkpoint root as a
+challenge opens it, and the bytes of the stage's input list, which the
+checkpoint commits to by hash (`NotTheInputManifest`). The claim is void when
+the list is not in the form below.
+
+**`NotTheReadCheck`: a record read from another check.** The caller gives the
+records the claim stated, which the contract holds to the digest it kept
+(`NotTheStatedRecords`); the claim's last checkpoint, opened, with its input
+list; an input of it the records name a check for (`NoStatedCheck`); and the
+checkpoint at the position they name, opened. The claim is void when that
+checkpoint's output commitment is not what the list holds for the input. A
+list that cannot be read voids it as above, and an input the list does not
+hold is not this question's (`NotAnInput`): Raster's proof shows a stage that
+did not load an input it takes.
 
 A commitment is 32 bytes. An input list writes it as 64 lowercase hex digits,
 and the contract reads it back to bytes once and compares bytes. Text that is
@@ -237,25 +263,26 @@ one thing to every reader they must be exactly the canonical encoding of what
 they hold: two spaces of indent, the entries in ascending order of their
 names with none repeated, the three fields in order, and nothing else. Every
 name and field is plain text, printable ASCII with no quote and no backslash,
-so nothing is escaped. `InputManifest.sol` reads the list byte by byte in
-that form, and `read_input_manifest` in Rust holds the same rule.
+so nothing is escaped. And every entry is a SHA-256 commitment in an encoding
+Raster has, because Raster's proofs begin from its authorization program
+reading the list, and that program stops on any other. `InputManifest.sol`
+reads the list byte by byte in that form, and `readable_input_manifest` in
+Rust holds the same rule.
 
-**The pinned inputs.** The procedure lists, for each program, every
-input the pipeline template binds to a file the import wrote, with every
-commitment it is bound to: the tokenizer, the embedding, the model's
-descriptor, the witness each stage checks its data with, the decoder and the
-head, and one commitment per layer for the weights. They are read from the
-template as the piped inputs are, so nothing about them is particular to a
-model. An input bound per layer may hold any of its commitments: which layer
-belongs at which stage is the schedule's, checked inside the stages, and a
-challenger has every layer.
+**The registered inputs.** The procedure registers every run input the
+pipeline binds to a file the import wrote, each with its length and Raster's
+root over its values: the tokenizer, the embedding, the model's descriptor,
+the witness each stage checks its data with, the decoder and the head, the
+values a pipeline starts from, and one value per layer for the weights. They
+are read from the pipeline as its stages are, so nothing about them is
+particular to a model. Which layer's weights a stage loads is the
+structure's, and Raster's proof shows a stage that loaded another.
 
-**Cost.** On the small model's 87-checkpoint claim, voiding for a program
-used about 112,000 gas, for an input from an earlier stage about 686,000, for a
-pinned input about 646,000, and for an input the run gives, held against 18
-posted values, about 651,000. On gemma E2B, a layer stage held against the
-35 pinned weight commitments used about 888,000. Most of what is left is
-reading the input list byte by byte and opening the checkpoints.
+**Cost.** Voiding a claim on a wiring proof used about 380,000 gas, with
+2,148 bytes of call data, on the small model's 87-checkpoint claim and on a
+relay's of 262 checkpoints alike: the proof is one size whatever it is of.
+Finding the fault, proving it and wrapping the proof took 22 to 42 seconds on
+those claims. No proof of a real model's claim has been made.
 
 ### What `submitChallenge` checks
 
@@ -263,7 +290,7 @@ reading the input list byte by byte and opening the checkpoints.
 2. The checkpoint the challenge gives is the claim's at that stage: its hash,
    with the Merkle path given, makes the claim's checkpoint root.
 3. The stage names a program the procedure approves. A stage that does
-   not is `voidClaim`'s, and no replay of it is admitted.
+   not is a matter for a wiring proof, and no replay of it is admitted.
 4. The challenge disputes that checkpoint's output.
 5. The challenger's trace is in the one shape the protocol fixes for its
    length: Raster's own admission of a challenge
@@ -335,10 +362,11 @@ reads one wrongly.
 **The verifier.** `RasterVerifier` is RISC Zero's `RiscZeroGroth16Verifier`,
 unchanged, from `risc0-ethereum` v3.1.0 (`blockchain/contracts/lib`, with the one
 OpenZeppelin file it imports). That release takes proofs of the RISC Zero
-circuits Raster is built with. A deployment also pins the ids of Raster's two
-proof programs, which `iwebs evm proof-programs` prints, so it takes fault
-proofs of one build of Raster: after a Raster update, build IWEBS and deploy
-again.
+circuits Raster is built with. A deployment also pins the ids of Raster's
+three proof programs, which `iwebs evm proof-programs` prints: the transition
+program a fault proof is of, the check program a wiring proof is of, and the
+authorization program both read a stage's input list by. So it takes proofs
+of one build of Raster: after a Raster update, build IWEBS and deploy again.
 
 ## Starting from the blockchains
 
@@ -413,7 +441,8 @@ honest party runs.
   lies no replay shows in place of a false output: a checkpoint that names a
   program outside the approved set, and one that commits to an input list in
   which one input is not its producer's output. The second posts its own
-  input list beside the honest ones.
+  input list beside the honest ones. Raster's checks find both, and their
+  proof voids the claim.
 - `--fault arrangement [--input <name>]` writes a lie a replay shows on other
   inputs than the pipeline's: the stage is given, for one input, the value an
   earlier stage of the same program is given (another layer's weights,
@@ -480,10 +509,11 @@ program or other inputs, under other pinned programs, and with its journal or
 its seal changed. The proof names its own programs, so it stays one whatever
 Raster's current programs are.
 
-`iwebs test devstack replay faults` holds the two on-the-spot calls to IWEBS. It takes a claim
+`iwebs test devstack replay faults` holds the on-the-spot call to IWEBS. It takes a claim
 in the directory `iwebs claim fetch` wrote, asks the contract every question
-`iwebs claim audit` asks (of each checkpoint whether its program is approved,
-of each piped input whether it is its producer's output), and fails unless
+`iwebs claim audit` asks (of each checkpoint whether its input list can be
+read, of each record whether it is read from the check the result stage read,
+and with `--wiring-proof` whether the proof is of this claim), and fails unless
 the contract answers each as IWEBS does: it refuses to void an honest stage
 with the same error, and takes a fault IWEBS found. A fault found is then
 sent, and the claim must read as void of that fault. An honest claim is the

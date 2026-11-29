@@ -3,7 +3,7 @@
 
 use super::*;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::stage_dispute::{DefenceRefusal, PipelineCommitment};
 use raster_core::transition::{TraceCommitmentHeader, TransitionJournal};
@@ -44,29 +44,38 @@ fn empty_edge() -> String {
     hex::encode([0xee; 32])
 }
 
+/// The structure the fixture's pipeline is pinned as.
+const STRUCTURE: [u8; 32] = [0x5d; 32];
+
+/// The layer weights the fixture's import gives, one per layer.
+fn layer_values() -> Vec<String> {
+    vec![hex::encode([8; 32]), hex::encode([0x1b; 32])]
+}
+
+/// The run inputs of the fixture's pipeline with the values a run gives
+/// them, in name order: the forms and the text are the run's own, and the
+/// layer weights are the import's.
+fn run_inputs() -> Vec<(&'static str, Vec<String>)> {
+    vec![
+        ("forms", vec![hex::encode([6; 32])]),
+        ("layer", layer_values()),
+        ("text", vec![hex::encode([9; 32])]),
+    ]
+}
+
 /// Four programs: the first takes nothing from the pipeline, a layer takes
 /// `activations` from a bind or another layer, the check takes
 /// `activations` from a layer and `prior` from a check or the empty edge,
-/// and the result takes `check` from a check.
+/// and the result takes `check` from a check. The pins hold none of that:
+/// the structure does, and the pins hold its digest.
 fn pins() -> ContractPins {
     let model_commitments = vec![ModelCommitment {
         role: String::from("tokenizer"),
         commitment: hex::encode([7; 32]),
     }];
-    let program = |stage: &str, id: [u8; 32], piped_inputs| StageProgram {
+    let program = |stage: &str, id: [u8; 32]| StageProgram {
         stage: stage.to_string(),
         program_commitment: hex::encode(id),
-        piped_inputs,
-        run_inputs: vec![String::from("text")],
-        pinned_inputs: vec![PinnedInput {
-            name: String::from("layer"),
-            values: vec![hex::encode([8; 32]), hex::encode([0x1b; 32])],
-        }],
-    };
-    let input = |name: &str, producers: &[&str], empty_values: Vec<String>| PipedInput {
-        name: name.to_string(),
-        producers: producers.iter().map(|p| p.to_string()).collect(),
-        empty_values,
     };
     ContractPins {
         version: CONTRACT_PINS_VERSION,
@@ -74,29 +83,10 @@ fn pins() -> ContractPins {
         programs: ProgramPins {
             family: String::from("gemma-dense"),
             stage_programs: vec![
-                program("prompt-bind", BIND, vec![]),
-                program(
-                    "prefill-range",
-                    LAYER,
-                    vec![input(
-                        "activations",
-                        &["prompt-bind", "prefill-range"],
-                        vec![],
-                    )],
-                ),
-                program(
-                    "sequence-check",
-                    CHECK,
-                    vec![
-                        input("activations", &["prefill-range"], vec![]),
-                        input("prior", &["sequence-check"], vec![empty_edge()]),
-                    ],
-                ),
-                program(
-                    "claim-result",
-                    RESULT,
-                    vec![input("check", &["sequence-check"], vec![])],
-                ),
+                program("prompt-bind", BIND),
+                program("prefill-range", LAYER),
+                program("sequence-check", CHECK),
+                program("claim-result", RESULT),
             ],
         },
         models: vec![ModelPins {
@@ -105,6 +95,20 @@ fn pins() -> ContractPins {
             range_size: 512,
         }],
     }
+}
+
+/// The inputs the fixture's procedure registers: the layer weights, which
+/// the import gives.
+fn registered() -> Vec<PinnedInput> {
+    vec![PinnedInput {
+        name: String::from("layer"),
+        len: 2,
+        root: input_root(&layer_values()).unwrap(),
+    }]
+}
+
+fn structure() -> String {
+    hex::encode(STRUCTURE)
 }
 
 /// What an inference on this model submits for this output of the
@@ -184,6 +188,21 @@ impl Claim {
         let input = hex::encode([5; 32]);
         let list = CheckpointList { checkpoints };
         let hashes = checkpoints_txt(&list);
+        let last = list.checkpoints.last().unwrap();
+        // The claim names every input, and gives the values of its own: the
+        // layer weights are the import's.
+        let raster = RasterHeader {
+            inputs: run_inputs()
+                .into_iter()
+                .map(|(name, values)| HeaderInput {
+                    name: name.to_string(),
+                    values: if name == "layer" { Vec::new() } else { values },
+                })
+                .collect(),
+            result_stage: list.checkpoints.len() as u32 - 1,
+            result_payload: last.output_sha256.clone(),
+            result_structural: last.output_commitment.clone(),
+        };
         let submission = ClaimSubmission {
             version: CLAIM_SUBMISSION_VERSION,
             procedure_kind: ProcedureKind::verify_single(),
@@ -200,6 +219,7 @@ impl Claim {
                 &procedure_definition::checkpoint::checkpoint_hashes(&list).unwrap(),
             )
             .unwrap(),
+            raster,
             // The run inputs the claim posted: its text and its forms.
             availability: vec![PostedBlob {
                 pointer: crate::availability::BlobPointer {
@@ -267,19 +287,30 @@ impl Claim {
         CheckpointHashes::open(&self.submission, &self.hashes).unwrap()
     }
 
-    /// The link check as a challenger pointing at `stage` and `input`
-    /// would have a contract make it.
-    fn link(&self, stage: u32, input: &str) -> std::result::Result<LinkCheck, ChallengeRefusal> {
-        let checkpoint = &self.list.checkpoints[stage as usize];
-        let producer = checkpoint
-            .input_sources
-            .get(input)
-            .and_then(|index| self.list.checkpoints.get(*index as usize));
-        self.opened().check_link(
-            &pins().programs,
+    /// Whether stage `stage`'s input list can be read, as a challenger
+    /// pointing at it would have a contract say.
+    fn readable(&self, stage: u32) -> std::result::Result<Option<ClaimFault>, ChallengeRefusal> {
+        self.opened().check_readable(
             stage,
-            checkpoint,
+            &self.list.checkpoints[stage as usize],
             &self.manifests[stage as usize],
+        )
+    }
+
+    /// Whether the check the claim's records name for `input` of its result
+    /// stage is the one that stage read.
+    fn read_check(&self, input: &str) -> std::result::Result<Option<ClaimFault>, ChallengeRefusal> {
+        let stated = stated_records(self);
+        let last = self.list.checkpoints.len() - 1;
+        let producer = stated
+            .result_inputs
+            .get(input)
+            .and_then(|position| self.list.checkpoints.get(*position as usize))
+            .unwrap_or(&self.list.checkpoints[0]);
+        self.opened().check_read_check(
+            &stated,
+            &self.list.checkpoints[last],
+            &self.manifests[last],
             input,
             producer,
         )
@@ -342,17 +373,9 @@ fn consensus_pins() -> (ProgramPins, [ModelPins; 2]) {
     programs
         .stage_programs
         .retain(|program| program.stage != "claim-result");
-    let check = |name: &str| PipedInput {
-        name: name.to_string(),
-        producers: vec![String::from("sequence-check")],
-        empty_values: Vec::new(),
-    };
     programs.stage_programs.push(StageProgram {
         stage: String::from("consensus-result"),
         program_commitment: hex::encode(CONSENSUS),
-        piped_inputs: vec![check("first"), check("second")],
-        run_inputs: vec![String::from("forms")],
-        pinned_inputs: Vec::new(),
     });
     (programs, [single.models[0].clone(), second])
 }

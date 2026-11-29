@@ -2287,7 +2287,7 @@ inputs.edge = { from = "claimed.edge" }
     #[test]
     fn checkpoint_verifier_detects_hash_mismatch() {
         let base = test_base_dir();
-        let stage_dir = write_checkpoint_stage(&base, "stage_a", "commit-a", b"output-a");
+        let stage_dir = write_checkpoint_stage(&base, "stage_a", &"ca".repeat(32), b"output-a");
         let list_path = base.join(CHECKPOINT_LIST_JSON);
         let expected = read_checkpoint_from_stage_dir("stage_a", &stage_dir).unwrap();
         let expected_hash = checkpoint_hash(&expected).unwrap();
@@ -2317,7 +2317,7 @@ inputs.edge = { from = "claimed.edge" }
     #[test]
     fn checkpoint_verifier_detects_missing_claimed_hash_immediately() {
         let base = test_base_dir();
-        let stage_dir = write_checkpoint_stage(&base, "stage_a", "commit-a", b"output-a");
+        let stage_dir = write_checkpoint_stage(&base, "stage_a", &"ca".repeat(32), b"output-a");
         let list_path = base.join(CHECKPOINT_LIST_JSON);
         let mut verifier = CheckpointVerifierState::new(CheckpointHashVerifier {
             claimed_hashes_path: base.join("checkpoints.txt"),
@@ -2341,7 +2341,7 @@ inputs.edge = { from = "claimed.edge" }
     #[test]
     fn checkpoint_verifier_detects_missing_recomputed_hash_at_end() {
         let base = test_base_dir();
-        let stage_dir = write_checkpoint_stage(&base, "stage_a", "commit-a", b"output-a");
+        let stage_dir = write_checkpoint_stage(&base, "stage_a", &"ca".repeat(32), b"output-a");
         let list_path = base.join(CHECKPOINT_LIST_JSON);
         let expected = read_checkpoint_from_stage_dir("stage_a", &stage_dir).unwrap();
         let expected_hash = checkpoint_hash(&expected).unwrap();

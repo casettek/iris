@@ -8,9 +8,9 @@
 # trusted host whose signature stands for a blob's availability proof.
 #
 # The claims contract is deployed with RISC Zero's verifier and the ids of
-# Raster's two proof programs, which the IWEBS binary names. A deployment
-# takes fault proofs of that build of Raster only: after a Raster update,
-# build IWEBS and deploy again.
+# Raster's three proof programs, which the IWEBS binary names. A deployment
+# takes proofs of that build of Raster only: after a Raster update, build
+# IWEBS and deploy again.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -43,23 +43,26 @@ programs=$("$iwebs" evm proof-programs) || {
 program() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" <<< "$programs" | head -1; }
 transition=$(program transition_image_id)
 authorization=$(program authorization_image_id)
+check=$(program pipeline_check_image_id)
 
 oracle=$(deploy DataRootOracle "$IWEBS_SENDER_ADDRESS")
 registry=$(deploy IwebsRegistry "$IWEBS_SENDER_ADDRESS")
 verifier=$(deploy RasterVerifier)
-# The claims contract calls these two as deployed libraries: its own code is
-# near the size a contract may be.
+# The claims contract calls these three as deployed libraries: its own code
+# is near the size a contract may be.
 manifest=$(deploy InputManifest)
 journal=$(deploy RasterJournal)
-[ -n "$manifest" ] && [ -n "$journal" ] || {
+header=$(deploy RasterClaim)
+[ -n "$manifest" ] && [ -n "$journal" ] && [ -n "$header" ] || {
   echo "a library did not deploy" >&2
   exit 1
 }
 link=(--libraries "src/InputManifest.sol:InputManifest:$manifest"
-  --libraries "src/RasterJournal.sol:RasterJournal:$journal")
+  --libraries "src/RasterJournal.sol:RasterJournal:$journal"
+  --libraries "src/RasterClaim.sol:RasterClaim:$header")
 claims=$(deploy IwebsClaims "$registry" "$oracle" "$IWEBS_ATTESTER_ADDRESS" \
   "$IWEBS_RETENTION_SECS" "$IWEBS_CHALLENGE_PERIOD_SECS" "$IWEBS_FAULT_PROOF_PERIOD_SECS" \
-  "$verifier" "$transition" "$authorization")
+  "$verifier" "$transition" "$authorization" "$check")
 [ -n "$oracle" ] && [ -n "$registry" ] && [ -n "$verifier" ] && [ -n "$claims" ] || {
   echo "a contract did not deploy" >&2
   exit 1
@@ -69,7 +72,7 @@ claims=$(deploy IwebsClaims "$registry" "$oracle" "$IWEBS_ATTESTER_ADDRESS" \
 # name the error a refused one reverted with.
 errors=$(mktemp)
 trap 'rm -f "$errors"' EXIT
-for contract in DataRootOracle IwebsRegistry IwebsClaims RasterJournal InputManifest; do
+for contract in DataRootOracle IwebsRegistry IwebsClaims RasterJournal RasterClaim InputManifest; do
   foundry forge inspect "$contract" errors --json 2> /dev/null
 done > "$errors"
 
@@ -81,6 +84,7 @@ done > "$errors"
   --set "verifier=$verifier" \
   --set "transition_image_id=$transition" \
   --set "authorization_image_id=$authorization" \
+  --set "pipeline_check_image_id=$check" \
   --set "relayer=$IWEBS_SENDER_ADDRESS" \
   --set "owner=$IWEBS_SENDER_ADDRESS" \
   --set "attester=$IWEBS_ATTESTER_ADDRESS" \

@@ -6,6 +6,7 @@ import "./IwebsEncoding.sol";
 import "./IwebsRegistry.sol";
 import "./DataRootOracle.sol";
 import "./RasterJournal.sol";
+import "./RasterClaim.sol";
 import "./InputManifest.sol";
 import {IRiscZeroVerifier} from "risc0/IRiscZeroVerifier.sol";
 
@@ -23,6 +24,14 @@ import {IRiscZeroVerifier} from "risc0/IRiscZeroVerifier.sol";
 /// trace (`submitFaultProof`), which this contract verifies for real: the
 /// Groth16 proof through RISC Zero's verifier, and what its journal says
 /// against the challenge it holds.
+///
+/// How a claim's stages are wired is Raster's to judge. A claim carries
+/// Raster's header, and a proof of Raster's check program that states a fault
+/// of it voids the claim (`voidClaim`), verified the same way. The header is
+/// made here, from the procedure and from what the claim posted. Two things
+/// this contract judges itself after a claim arrives, because Raster's proof
+/// cannot: that a stage's input list can be read, and that the check a
+/// claim's record is read from is the one its result stage read.
 ///
 /// What follows from any of it is not here: the clocks that close a claim or
 /// a challenge, bonds, how several challenges of one claim are settled, and
@@ -43,8 +52,10 @@ contract IwebsClaims {
     /// Raster's transition program: the one a fault proof is a proof of.
     bytes32 public immutable transitionImageId;
     /// Raster's authorization program: the one a fault proof's inputs were
-    /// checked by.
+    /// checked by, and a wiring proof's.
     bytes32 public immutable authorizationImageId;
+    /// Raster's check program: the one a wiring proof is a proof of.
+    bytes32 public immutable pipelineCheckImageId;
 
     struct Accepted {
         bytes32 procedure;
@@ -52,9 +63,11 @@ contract IwebsClaims {
         uint32 checkpointCount;
         bytes32 checkpointsRoot;
         uint64 submittedAt;
-        /// The SHA-256 of the commitments of the run inputs the claim
-        /// posted, in the order its blobs state them.
-        bytes32 postedInputs;
+        /// Raster's claim digest: the hash of the header made of the claim,
+        /// which a wiring proof names.
+        bytes32 claimDigest;
+        /// The digest of the records the claim stated.
+        bytes32 statedDigest;
     }
 
     struct Admitted {
@@ -70,27 +83,6 @@ contract IwebsClaims {
         bytes32 inputCommitment;
         /// When a fault proof showed the challenger's trace false, or zero.
         uint64 dismissedAt;
-    }
-
-    /// What a challenger showed wrong with a claim on the spot, with no
-    /// replay: `blockchain_rules::checks::StageAdmission` and
-    /// `LinkFault`. The first stands for no fault.
-    enum ClaimFault {
-        None,
-        // The stage's program is outside the procedure's approved set.
-        UnapprovedProgram,
-        // The stage's input list is not in its canonical form, or lacks an
-        // input its program takes.
-        UnreadableInputs,
-        // An input the program takes from an earlier stage is not an earlier
-        // stage's output: no producer is named, it is not earlier, it is not
-        // of a kind that makes this input, or it made something else.
-        NotAnEarlierOutput,
-        // An input the program is given from fixed data is no commitment
-        // the procedure pins for it.
-        NotAPinnedValue,
-        // An input the run gives is no value the claim posted.
-        NotAPostedValue
     }
 
     /// A claim a challenger showed void, the stage it pointed at and when.
@@ -163,10 +155,11 @@ contract IwebsClaims {
     error NoFault();
     error AlreadyVoided(bytes32 id);
     error NotTheInputManifest();
-    error UnapprovedStage();
     error NotAnInput();
-    error NotThePostedInputs();
-    error ProducerNotPresented();
+    error NoStatedCheck();
+    error NotTheStatedRecords();
+    error AnotherClaim();
+
     // A fault proof.
     error UnknownChallenge(bytes32 id);
     error AlreadyDismissed(bytes32 id);
@@ -187,7 +180,8 @@ contract IwebsClaims {
         uint64 faultProofPeriod_,
         IRiscZeroVerifier verifier_,
         bytes32 transitionImageId_,
-        bytes32 authorizationImageId_
+        bytes32 authorizationImageId_,
+        bytes32 pipelineCheckImageId_
     ) {
         registry = registry_;
         oracle = oracle_;
@@ -200,6 +194,7 @@ contract IwebsClaims {
         verifier = verifier_;
         transitionImageId = transitionImageId_;
         authorizationImageId = authorizationImageId_;
+        pipelineCheckImageId = pipelineCheckImageId_;
     }
 
     // ----------------------------------------------------------------- claim
@@ -223,8 +218,9 @@ contract IwebsClaims {
         _checkInferences(procedure, claim);
         _checkOrigin(procedure, claim);
         _checkPosted(claim.availability, claim.claimer, uint64(block.timestamp) + challengePeriod);
-        bytes32 postedInputs = _checkHolds(claim);
-        _checkStatedRecords(procedure, claim);
+        _checkHolds(claim);
+        bytes32 statedDigest = _checkStatedRecords(procedure, claim);
+        bytes32 claimDigest = _checkHeader(claim);
 
         claims[claimId] = Accepted({
             procedure: claim.procedure,
@@ -232,7 +228,8 @@ contract IwebsClaims {
             checkpointCount: claim.checkpointCount,
             checkpointsRoot: claim.checkpointsRoot,
             submittedAt: uint64(block.timestamp),
-            postedInputs: postedInputs
+            claimDigest: claimDigest,
+            statedDigest: statedDigest
         });
         emit ClaimAccepted(claimId, claim.procedure, claim.claimer, claim.checkpointsRoot);
     }
@@ -378,21 +375,34 @@ contract IwebsClaims {
         return false;
     }
 
-    /// `check_holds`: the blobs hold the claim's checkpoint list. Returns
-    /// `posted_inputs_digest`: the digest of the run inputs they hold. Which
-    /// inputs a claim must have posted is not judged here: a stage input
-    /// that was not posted is a fault of the checkpoint that names it
-    /// (`voidClaim`).
-    function _checkHolds(Claim memory claim) private pure returns (bytes32) {
-        bool checkpoints;
-        bytes memory posted;
+    /// Raster's claim digest: the hash of the header `RasterClaim` makes of
+    /// the claim, from the procedure and from the run inputs the claim
+    /// posted, taken here in the order its blobs state them.
+    function _checkHeader(Claim memory claim) private view returns (bytes32) {
+        uint256 count;
         for (uint256 i = 0; i < claim.availability.length; i++) {
-            BlobContents memory held = claim.availability[i].contents;
-            checkpoints = checkpoints || _has(held.checkpointLists, claim.checkpointsRoot);
-            posted = abi.encodePacked(posted, held.runInputs);
+            count += claim.availability[i].contents.runInputs.length;
+        }
+        bytes32[] memory posted = new bytes32[](count);
+        count = 0;
+        for (uint256 i = 0; i < claim.availability.length; i++) {
+            bytes32[] memory held = claim.availability[i].contents.runInputs;
+            for (uint256 j = 0; j < held.length; j++) {
+                posted[count++] = held[j];
+            }
+        }
+        return RasterClaim.claimDigest(
+            registry, claim.procedure, claim.raster, posted, claim.checkpointCount, claim.checkpointsRoot
+        );
+    }
+
+    /// `check_holds`: the blobs hold the claim's checkpoint list.
+    function _checkHolds(Claim memory claim) private pure {
+        bool checkpoints;
+        for (uint256 i = 0; i < claim.availability.length; i++) {
+            checkpoints = checkpoints || _has(claim.availability[i].contents.checkpointLists, claim.checkpointsRoot);
         }
         if (!checkpoints) revert CheckpointsNotPosted();
-        return sha256(posted);
     }
 
     // --------------------------------------------------------------- records
@@ -407,11 +417,15 @@ contract IwebsClaims {
     /// of the stages' outputs by the claim's proof; nothing is decoded here.
     /// An inference the result stage does not read is held by the relay that
     /// reads it (`_checkOrigin`).
-    function _checkStatedRecords(Procedure memory procedure, Claim memory claim) private view {
+    function _checkStatedRecords(Procedure memory procedure, Claim memory claim)
+        private
+        view
+        returns (bytes32 digest)
+    {
         // The entry the claim gives in full is one a posted blob lists, and
         // is of the claim's own checkpoint list.
         StatedRecords memory stated = claim.stated;
-        bytes32 digest = IwebsEncoding.statedRecordsDigest(stated);
+        digest = IwebsEncoding.statedRecordsDigest(stated);
         bool listed;
         for (uint256 i = 0; i < claim.availability.length; i++) {
             listed = listed || _has(claim.availability[i].contents.records, digest);
@@ -462,14 +476,11 @@ contract IwebsClaims {
         pure
         returns (bool named, StatedCheck memory check)
     {
-        for (uint256 i = 0; i < stated.resultInputs.length; i++) {
-            if (!IwebsEncoding.sameText(stated.resultInputs[i].name, input)) continue;
-            for (uint256 j = 0; j < stated.checks.length; j++) {
-                if (stated.checks[j].checkpoint == stated.resultInputs[i].position) {
-                    return (true, stated.checks[j]);
-                }
+        (bool stated_, uint32 position) = _statedPosition(stated, input);
+        for (uint256 j = 0; stated_ && j < stated.checks.length; j++) {
+            if (stated.checks[j].checkpoint == position) {
+                return (true, stated.checks[j]);
             }
-            return (false, check);
         }
     }
 
@@ -487,8 +498,8 @@ contract IwebsClaims {
 
         _open(claim, challenge.stage, challenge.checkpoint, challenge.path);
         // A stage that names a program outside the approved set is not a
-        // matter for a replay: it voids the claim by itself, and
-        // `voidClaim` is how a challenger says so.
+        // matter for a replay: Raster's check program proves the claim
+        // wired wrongly, and `voidClaim` takes that proof.
         if (registry.stageOf(claim.procedure, challenge.checkpoint.program) == bytes32(0)) {
             revert UnapprovedProgram(challenge.checkpoint.program);
         }
@@ -532,22 +543,35 @@ contract IwebsClaims {
         private
         pure
     {
-        if (path.length != IwebsEncoding.TREE_DEPTH || stage >= claim.checkpointCount) revert NotTheCheckpoint();
-        bytes32 root =
-            IwebsEncoding.listRoot(IwebsEncoding.checkpointHash(checkpoint), stage, claim.checkpointCount, path);
-        if (root != claim.checkpointsRoot) revert NotTheCheckpoint();
+        if (
+            !RasterClaim.opens(
+                claim.checkpointsRoot, claim.checkpointCount, RasterClaim.checkpointLeaf(checkpoint), stage, path
+            )
+        ) revert NotTheCheckpoint();
     }
 
     // -----------------------------------------------------------------------
-    // A fault pointed at, with no replay
+    // A fault shown, with no replay
     // -----------------------------------------------------------------------
     //
     // A replay runs the program a checkpoint names on the inputs it names, so
     // it says nothing of whether that is the program that should run or
-    // whether those inputs came from where the claim says. A challenger
-    // points at either, the contract reads the claim's own checkpoints, and
-    // the claim is void in the same transaction: there is nothing to answer.
-    // Anyone may point. What a void claim costs its claimer is not here.
+    // whether those inputs came from where the pipeline takes them. Raster's
+    // check program says both, and a proof of it that states a fault voids
+    // the claim. Two more things void one, read from the claim's own
+    // checkpoints. In each case the claim is void in the same transaction:
+    // there is nothing to answer. Anyone may show a fault. What a void claim
+    // costs its claimer is not here.
+
+    /// Hold a Groth16 seal to a program and its journal. The verifier
+    /// reverts on a proof it does not take, with its own errors or with
+    /// none.
+    function _verify(bytes memory seal, bytes32 imageId, bytes memory journal) private view {
+        try verifier.verify(seal, imageId, sha256(journal)) {}
+        catch {
+            revert ProofNotVerified();
+        }
+    }
 
     function _void(bytes32 claimId, uint32 stage, ClaimFault fault) private {
         voided[claimId] = Voided({fault: fault, stage: stage, voidedAt: uint64(block.timestamp)});
@@ -560,87 +584,84 @@ contract IwebsClaims {
         if (voided[claimId].voidedAt != 0) revert AlreadyVoided(claimId);
     }
 
-    /// Show that a checkpoint of a claim is not one the procedure
-    /// allows: `encoded` is a `CheckpointFault`, the claim's own checkpoint at
-    /// a stage, opened, and what is asked of it.
+    /// Show a fault of a claim: `encoded` is a `ShownFault`, which says which
+    /// fault and gives what shows it. Reverts with `NoFault` when the claim
+    /// is as it should be there.
     ///
-    /// With no input named, the question is the stage's program: it must be
-    /// one the procedure approves. With an input named, the question is
-    /// where that input comes from. An input the program takes from an
-    /// earlier stage must be that stage's output; an input bound to fixed
-    /// data, such as the model's, must be a commitment the procedure
-    /// pins; an input the run gives must be one the claim posted. The checks
-    /// and their order are `CheckpointHashes::check_link`'s. Reverts with
-    /// `NoFault` when the checkpoint is as it should be.
-    ///
-    /// So a stage's inputs are always ones a challenger also holds, and two
-    /// parties that disagree about a stage ran it on the same inputs. What a
-    /// posted input says is not judged, nor whether a held value is the one
-    /// the pipeline gives that stage: the stage checks both as it runs, and a
-    /// replay on the same inputs shows a stage that said otherwise.
-    ///
-    /// Nothing here is the challenger's word. The stage's checkpoint says
-    /// which checkpoint produced the input, the input list it commits to says
-    /// what the stage loaded, and the procedure says where the input may
-    /// come from.
+    /// Nothing here is the challenger's word. A wiring proof is Raster's, of
+    /// the header this contract made of the claim. The rest is read from the
+    /// claim's own checkpoints and records, each held to what the contract
+    /// took when the claim arrived.
     function voidClaim(bytes calldata encoded) external {
-        CheckpointFault memory fault = abi.decode(encoded, (CheckpointFault));
-        Accepted memory claim = _held(fault.claimId);
-        _open(claim, fault.stage, fault.checkpoint, fault.path);
-        bool approved = registry.stageOf(claim.procedure, fault.checkpoint.program) != bytes32(0);
+        ShownFault memory shown = abi.decode(encoded, (ShownFault));
+        Accepted memory claim = _held(shown.claimId);
         ClaimFault found;
-        if (bytes(fault.input).length == 0) {
-            found = approved ? ClaimFault.None : ClaimFault.UnapprovedProgram;
-        } else {
-            if (sha256(fault.manifest) != fault.checkpoint.inputCommitment) revert NotTheInputManifest();
-            // What an unapproved program takes is not defined: ask of its
-            // program instead.
-            if (!approved) revert UnapprovedStage();
-            found = _inputFault(claim, fault);
+        uint32 stage;
+        if (shown.fault == ClaimFault.Wiring) {
+            found = _wiringFault(claim, shown);
+        } else if (shown.fault == ClaimFault.UnreadableInputs) {
+            stage = shown.stage;
+            found = _unreadableInputs(claim, shown);
+        } else if (shown.fault == ClaimFault.NotTheReadCheck) {
+            stage = claim.checkpointCount - 1;
+            found = _anotherReadCheck(claim, shown);
         }
         if (found == ClaimFault.None) revert NoFault();
-        _void(fault.claimId, fault.stage, found);
+        _void(shown.claimId, stage, found);
     }
 
-    /// What is wrong with where a stage's input comes from, or `None`.
-    function _inputFault(Accepted memory claim, CheckpointFault memory fault) private view returns (ClaimFault) {
-        InputRule memory rule = registry.inputOf(claim.procedure, fault.checkpoint.program, fault.input);
-        // A name the program's entry does not list is not an input of it.
-        if (!rule.piped && !rule.pinned && !rule.run) revert NotAnInput();
-
-        // A commitment is 32 bytes, written in the list as 64 lowercase hex
-        // digits. Text that is not that is no commitment, and equals none.
-        (bool readable, bool found, bool is32, bytes32 loaded) =
-            InputManifest.valueOf(fault.manifest, bytes(fault.input));
-        if (!readable || !found) return ClaimFault.UnreadableInputs;
-        if (!rule.piped) {
-            // Bound to fixed data: the model's, or another pinned identity.
-            // The stage checks what it loads against that identity as it
-            // runs, and that holds only for an input a challenger also has,
-            // so the stage may name nothing but a pinned commitment.
-            if (is32 && _has(rule.pinnedValues, loaded)) return ClaimFault.None;
-            if (!rule.run) return ClaimFault.NotAPinnedValue;
-            // Given by the run: the claimer posted it, or a challenger has
-            // nothing to run the stage on.
-            if (sha256(abi.encodePacked(fault.posted)) != claim.postedInputs) revert NotThePostedInputs();
-            return is32 && _has(fault.posted, loaded) ? ClaimFault.None : ClaimFault.NotAPostedValue;
+    /// `wiring_proof_is_of`: a proof of Raster's check program that states a
+    /// fault, of this claim's header, under the procedure's structure. Which
+    /// fault it states is not read.
+    function _wiringFault(Accepted memory claim, ShownFault memory shown) private view returns (ClaimFault) {
+        CheckVerdict memory verdict = RasterJournal.readCheck(shown.journal);
+        if (!verdict.fault) revert NotAFaultVerdict();
+        // The digest is of a header this contract made of the procedure's
+        // structure, and the check program holds a claim to the structure its
+        // header names, so a proof of this digest is of that structure.
+        if (verdict.claimDigest != claim.claimDigest) revert AnotherClaim();
+        // The journal names the program a stage's input list was read by. A
+        // proof that names another read it by nothing this contract knows.
+        if (verdict.authorized && verdict.authorizationImageId != authorizationImageId) {
+            revert AuthorizationImageIdMismatch();
         }
-        if (is32 && _has(rule.emptyValues, loaded)) return ClaimFault.None;
-        (bool named, uint32 producer) = _producerOf(fault.checkpoint, fault.input);
-        if (!named || producer >= fault.stage) return ClaimFault.NotAnEarlierOutput;
-        if (!fault.hasProducer) revert ProducerNotPresented();
-        _open(claim, producer, fault.producer, fault.producerPath);
-        bytes32 kind = registry.stageOf(claim.procedure, fault.producer.program);
-        if (kind == bytes32(0) || !_has(rule.producers, kind)) return ClaimFault.NotAnEarlierOutput;
-        return is32 && fault.producer.outputCommitment == loaded ? ClaimFault.None : ClaimFault.NotAnEarlierOutput;
+        _verify(shown.seal, pipelineCheckImageId, shown.journal);
+        return ClaimFault.Wiring;
     }
 
-    /// The checkpoint a stage's own checkpoint names as the producer of one
-    /// of its inputs.
-    function _producerOf(Checkpoint memory checkpoint, string memory input) private pure returns (bool, uint32) {
-        for (uint256 i = 0; i < checkpoint.inputSources.length; i++) {
-            if (IwebsEncoding.sameText(checkpoint.inputSources[i].name, input)) {
-                return (true, checkpoint.inputSources[i].position);
+    /// `check_readable`: a stage's input list is not one every reader takes
+    /// the same way and Raster's authorization program reads.
+    function _unreadableInputs(Accepted memory claim, ShownFault memory shown) private pure returns (ClaimFault) {
+        _open(claim, shown.stage, shown.checkpoint, shown.path);
+        if (sha256(shown.manifest) != shown.checkpoint.inputCommitment) revert NotTheInputManifest();
+        (bool readable,,) = InputManifest.commitmentOf(shown.manifest, "");
+        return readable ? ClaimFault.None : ClaimFault.UnreadableInputs;
+    }
+
+    /// `check_read_check`: the checkpoint the claim's records name for an
+    /// input of its result stage did not produce what that stage loaded. A
+    /// record is taken from the check at that position, and the result stage
+    /// is too short to be disputed, so the position is held here. Raster's
+    /// proof holds the result stage to the stage the structure gives it.
+    function _anotherReadCheck(Accepted memory claim, ShownFault memory shown) private pure returns (ClaimFault) {
+        if (IwebsEncoding.statedRecordsDigest(shown.stated) != claim.statedDigest) revert NotTheStatedRecords();
+        _open(claim, claim.checkpointCount - 1, shown.checkpoint, shown.path);
+        if (sha256(shown.manifest) != shown.checkpoint.inputCommitment) revert NotTheInputManifest();
+        (bool named, uint32 position) = _statedPosition(shown.stated, shown.input);
+        if (!named) revert NoStatedCheck();
+        (bool readable, bool found, bool is32, bytes32 loaded) =
+            InputManifest.valueOf(shown.manifest, bytes(shown.input));
+        if (!readable) return ClaimFault.UnreadableInputs;
+        if (!found) revert NotAnInput();
+        _open(claim, position, shown.producer, shown.producerPath);
+        return is32 && shown.producer.outputCommitment == loaded ? ClaimFault.None : ClaimFault.NotTheReadCheck;
+    }
+
+    /// The position a claim's records name for an input of its result stage.
+    function _statedPosition(StatedRecords memory stated, string memory input) private pure returns (bool, uint32) {
+        for (uint256 i = 0; i < stated.resultInputs.length; i++) {
+            if (IwebsEncoding.sameText(stated.resultInputs[i].name, input)) {
+                return (true, stated.resultInputs[i].position);
             }
         }
         return (false, 0);
@@ -681,12 +702,7 @@ contract IwebsClaims {
         if (verdict.program != challenge.program) revert AnotherProgram();
         if (verdict.inputManifest != challenge.inputCommitment) revert AnotherInputManifest();
 
-        // The verifier reverts on a proof it does not take, with its own
-        // errors or with none.
-        try verifier.verify(proof.seal, transitionImageId, sha256(proof.journal)) {}
-        catch {
-            revert ProofNotVerified();
-        }
+        _verify(proof.seal, transitionImageId, proof.journal);
 
         challenge.dismissedAt = uint64(block.timestamp);
         emit ChallengeDismissed(proof.challengeId, challenge.claimId);

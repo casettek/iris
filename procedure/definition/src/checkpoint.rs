@@ -3,11 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use raster_core::pipeline_structure::commitment::PipelineClaim;
+use raster_core::pipeline_structure::commitment::{PipelineClaim, StageCheckpoint};
+use raster_core::pipeline_structure::tree;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::encoding::{parse_hash, root_from_path, tree_path, tree_root, Encoder};
+use crate::encoding::parse_hash;
 use inference_manifest::io::{read_json, write_json};
 
 pub const CHECKPOINT_LIST_JSON: &str = "checkpoint_list.json";
@@ -43,9 +44,10 @@ pub struct Checkpoint {
     /// SHA-256 of the stage's `input_manifest.json`.
     pub input_commitment: String,
     /// For each input the stage takes from an earlier stage: that stage's
-    /// position in the claim's checkpoint list. A pointer, so the comparison
-    /// with the producer's output is one lookup; the stages themselves check
-    /// that it is the right producer.
+    /// position in the claim's checkpoint list. A pointer for whoever reads
+    /// the list. It is not part of what a claim commits to: Raster's
+    /// structure says which stage each input comes from, and its checks hold
+    /// a checkpoint to that.
     #[serde(default)]
     pub input_sources: BTreeMap<String, u32>,
     pub output_commitment: String,
@@ -137,22 +139,37 @@ pub fn checkpoint_hashes(list: &CheckpointList) -> Result<Vec<String>> {
     list.checkpoints.iter().map(checkpoint_hash).collect()
 }
 
-/// A checkpoint's hash: its fields in order, in the encoding a contract
-/// recomputes (`crate::encoding`). The producers are in name order.
+/// A checkpoint as Raster commits to one: the stage's name, its program, its
+/// input list's hash, and its output's two commitments. A field is 64 hex
+/// digits, or empty where a run recorded none. Any other text is no
+/// checkpoint.
+pub fn raster_checkpoint(checkpoint: &Checkpoint) -> Result<StageCheckpoint> {
+    let bytes = |text: &str, what: &str| -> Result<Vec<u8>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(parse_hash(text)
+            .with_context(|| {
+                format!(
+                    "{what} of `{}` is not 32 bytes of hex: {text}",
+                    checkpoint.stage
+                )
+            })?
+            .to_vec())
+    };
+    Ok(StageCheckpoint {
+        name: checkpoint.stage.clone(),
+        program_commitment: bytes(&checkpoint.program_commitment, "the program")?,
+        input_manifest_commitment: bytes(&checkpoint.input_commitment, "the input list")?,
+        output_payload_commitment: bytes(&checkpoint.output_sha256, "the output hash")?,
+        output_structural_commitment: bytes(&checkpoint.output_commitment, "the output")?,
+    })
+}
+
+/// A checkpoint's hash: Raster's leaf for it, in lowercase hex. A contract
+/// recomputes it from the same fields.
 pub fn checkpoint_hash(checkpoint: &Checkpoint) -> Result<String> {
-    let mut encoder = Encoder::new(b"iris/checkpoint/v1\0");
-    encoder
-        .text(&checkpoint.stage)
-        .hash(&checkpoint.program_commitment)
-        .hash(&checkpoint.input_commitment)
-        .count(checkpoint.input_sources.len());
-    for (input, producer) in &checkpoint.input_sources {
-        encoder.text(input).number(*producer);
-    }
-    encoder
-        .hash(&checkpoint.output_commitment)
-        .hash(&checkpoint.output_sha256);
-    Ok(hex::encode(encoder.finish()))
+    Ok(hex::encode(raster_checkpoint(checkpoint)?.leaf()))
 }
 
 fn list_values(hashes: &[String]) -> Result<Vec<[u8; 32]>> {
@@ -166,29 +183,31 @@ fn list_values(hashes: &[String]) -> Result<Vec<[u8; 32]>> {
         .collect()
 }
 
-fn list_commitment(count: u32, tree_root: &[u8; 32]) -> String {
-    let mut encoder = Encoder::new(b"iris/checkpoints/v1\0");
-    encoder.number(count).hash(&hex::encode(tree_root));
-    hex::encode(encoder.finish())
-}
-
-/// A claim's commitment to its checkpoint list: how many checkpoints it has
-/// and the root of the tree over their hashes, in order. `hashes` are the
-/// lines of `checkpoints.txt`.
+/// A claim's commitment to its checkpoint list: Raster's root over the
+/// checkpoints' hashes, in order. `hashes` are the lines of
+/// `checkpoints.txt`. The count is held beside the root, and fixes the
+/// tree's depth.
 pub fn checkpoints_root(hashes: &[String]) -> Result<String> {
     let values = list_values(hashes)?;
-    let root = tree_root(&values).context("a claim has more checkpoints than its tree holds")?;
-    Ok(list_commitment(values.len() as u32, &root))
+    u32::try_from(values.len()).context("a claim has more checkpoints than its tree holds")?;
+    Ok(hex::encode(tree::root(&values)))
 }
 
 /// The path that opens the checkpoint at `index` against
 /// [`checkpoints_root`], in lowercase hex.
 pub fn checkpoint_opening(hashes: &[String], index: usize) -> Result<Vec<String>> {
     let values = list_values(hashes)?;
-    Ok(tree_path(&values, index)
-        .with_context(|| format!("the list has no checkpoint {index}"))?
+    let position = u32::try_from(index)
+        .ok()
+        .filter(|_| index < values.len())
+        .with_context(|| format!("the list has no checkpoint {index}"))?;
+    Ok(tree::open(&values, position)
+        .path
         .iter()
-        .map(hex::encode)
+        .map(|sibling| {
+            let sibling: &[u8; 32] = sibling.as_ref();
+            hex::encode(sibling)
+        })
         .collect())
 }
 
@@ -203,16 +222,18 @@ pub fn verify_checkpoint_opening(
     path: &[String],
 ) -> bool {
     let opened = || {
-        if index >= count {
-            return None;
-        }
-        let value = parse_hash(&checkpoint_hash(checkpoint).ok()?)?;
+        let root = parse_hash(root)?;
+        let leaf = parse_hash(&checkpoint_hash(checkpoint).ok()?)?;
         let path = path
             .iter()
-            .map(|sibling| parse_hash(sibling))
+            .map(|sibling| parse_hash(sibling).map(Into::into))
             .collect::<Option<Vec<_>>>()?;
-        let tree_root = root_from_path(&value, index, &path)?;
-        Some(list_commitment(count, &tree_root) == root)
+        Some(tree::verify(
+            &root,
+            count,
+            &leaf,
+            &tree::Opening { index, path },
+        ))
     };
     opened().unwrap_or(false)
 }

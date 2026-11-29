@@ -18,7 +18,7 @@ interface Vm {
 contract HeldChallenges is IwebsClaims {
     constructor(IRiscZeroVerifier verifier_, bytes32 transition, bytes32 authorization)
         IwebsClaims(
-            IwebsRegistry(address(1)), DataRootOracle(address(1)), address(1), 0, 0, 0, verifier_, transition, authorization
+            IwebsRegistry(address(1)), DataRootOracle(address(1)), address(1), 0, 0, 0, verifier_, transition, authorization, bytes32(0)
         )
     {}
 

@@ -1,28 +1,29 @@
-//! What a procedure pins: the programs of a procedure kind and where each of
-//! their inputs comes from, the models, the parameters a run must have been
-//! made under, and what it requires of the run's source and result. Read from
-//! a pipeline template and the stage projects' locks.
+//! What a procedure pins: the programs of a procedure kind, the structure
+//! Raster pins its pipeline as, the inputs an import gives it, the models, the
+//! parameters a run must have been made under, and what it requires of the
+//! run's source and result. Read from a pipeline template and the stage
+//! projects' locks.
 //!
 //! A contract is configured with these before any claim arrives, which is
 //! where the names `ContractPins` and `contract_pins.json` come from. Nothing
 //! here needs a blockchain.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ::common_identity::context::parse_id;
 use anyhow::{Context, Result};
+use raster_core::pipeline_structure::tree;
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::locked_program_commitment;
-use crate::pipeline_manifest::{BindingDecl, PipelineManifest};
+use crate::pipeline_manifest::PipelineManifest;
 use crate::procedure_kind::ProcedureKind;
 use inference_manifest::native_run::{model_id_of, ModelCommitment, ModelManifest};
 
 /// Written beside a model import's `manifest.json`.
 pub const CONTRACT_PINS_JSON: &str = "contract_pins.json";
 
-pub const CONTRACT_PINS_VERSION: u32 = 8;
+pub const CONTRACT_PINS_VERSION: u32 = 9;
 
 /// What a contract pins before any claim arrives: the procedure kind it accepts
 /// claims of, that procedure kind's stage programs, and the model of each inference
@@ -41,8 +42,7 @@ pub struct ContractPins {
 }
 
 /// What is true of the stage programs whatever model they run: which
-/// programs a claim may name, and which of their inputs must be the output of
-/// an earlier stage.
+/// programs a claim may name.
 ///
 /// The program ids are the ones locked in each stage's `Raster.lock` at
 /// import time, so re-locking a stage means importing again.
@@ -56,53 +56,25 @@ pub struct ProgramPins {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct StageProgram {
     /// The stage project's directory name.
     pub stage: String,
     /// The program's identity from its `Raster.lock`, in lowercase hex.
     pub program_commitment: String,
-    /// The inputs this program takes from earlier stages. Every other input
-    /// is model data or a run input, which the program checks itself.
-    pub piped_inputs: Vec<PipedInput>,
-    /// The inputs a run gives this program: the prompt, the claimed tokens,
-    /// the run's configuration and schedule, the source and the forms. Each
-    /// is made from the run's new information, the procedure and the
-    /// model, so a challenger makes its own. One a challenger cannot make the
-    /// same is a matter for a later step, in which the claimer posts it on
-    /// request.
-    #[serde(default)]
-    pub run_inputs: Vec<String>,
-    /// The inputs this program is given from fixed data: the model's, and
-    /// whatever else an import writes once. The program checks what it loads
-    /// against a pinned identity as it runs. A check inside a stage holds
-    /// only for an input a challenger also has, so a checkpoint may name
-    /// nothing for such an input but a commitment listed here.
-    #[serde(default)]
-    pub pinned_inputs: Vec<PinnedInput>,
 }
 
-/// One input a stage program is given from fixed data.
+/// One run input an import gives, as Raster's claim header states a run
+/// input: how many values it has, and Raster's root over their commitments.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PinnedInput {
     pub name: String,
-    /// Every commitment the pipeline template binds the input to: one for an
-    /// input every stage of the program takes the same way, and one per
-    /// layer for an input that differs by layer.
-    pub values: Vec<String>,
-}
-
-/// One input a stage program takes from an earlier stage.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PipedInput {
-    pub name: String,
-    /// The stage programs whose output this input may be, by `stage` name.
-    /// It keeps an output of the wrong shape out of a stage, which the stage
-    /// could not decode and so could not record a fault about.
-    pub producers: Vec<String>,
-    /// The commitments of the empty values this input may hold in place of an
-    /// earlier output, where the pipeline starts. The stages accept them only
-    /// there.
-    pub empty_values: Vec<String>,
+    /// One for a plain input, and one per layer for a family.
+    pub len: u32,
+    /// Raster's root over the values' commitments, in order, in lowercase
+    /// hex.
+    pub root: String,
 }
 
 /// What is true of one model: its identity and the range size it is imported
@@ -231,35 +203,15 @@ impl ModelPins {
 
 impl ProgramPins {
     /// The stage programs a pipeline template names, with the program id each
-    /// stage project has locked and the inputs each takes from earlier
-    /// stages. `family` names the model families whose programs these are.
+    /// stage project has locked. `family` names the model families whose
+    /// programs these are.
     pub fn from_template(family: String, template: &str) -> Result<Self> {
-        let mut run_inputs = pipeline_run_inputs(template)?;
-        let mut pinned_inputs = pipeline_pinned_inputs(template)?;
-        let stage_programs = pipeline_wiring(template)?
+        let stage_programs = pipeline_projects(template)?
             .into_iter()
-            .map(|(project, piped_inputs)| {
-                // A piped input's fixed values are its empty values.
-                let pinned_inputs = pinned_inputs
-                    .remove(&project)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|(name, _)| !piped_inputs.iter().any(|input| input.name == *name))
-                    .map(|(name, values)| PinnedInput {
-                        name,
-                        values: values.into_iter().collect(),
-                    })
-                    .collect();
+            .map(|project| {
                 Ok(StageProgram {
                     stage: project_name(&project)?,
                     program_commitment: locked_program_commitment(&project)?,
-                    piped_inputs,
-                    run_inputs: run_inputs
-                        .remove(&project)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect(),
-                    pinned_inputs,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -288,16 +240,6 @@ impl ProgramPins {
     }
 }
 
-impl StageProgram {
-    pub fn piped_input(&self, name: &str) -> Option<&PipedInput> {
-        self.piped_inputs.iter().find(|input| input.name == name)
-    }
-
-    pub fn pinned_input(&self, name: &str) -> Option<&PinnedInput> {
-        self.pinned_inputs.iter().find(|input| input.name == name)
-    }
-}
-
 fn project_name(project: &Path) -> Result<String> {
     Ok(project
         .file_name()
@@ -306,92 +248,11 @@ fn project_name(project: &Path) -> Result<String> {
         .to_string())
 }
 
-/// A stage name with its indexes blanked, so `range_p3_l{l-1}` and
-/// `range_p{j}_l{l}` name the same kind of stage. The label of the inference
-/// a stage belongs to is kept as it is: two inferences of one pipeline may run
-/// different programs for stages of one name.
-fn stage_shape(name: &str) -> String {
-    let (mut shape, name) = match crate::procedure_kind::labelled_name(name) {
-        Some((inference, name)) => (crate::procedure_kind::inference_label(inference), name),
-        None => (String::new(), name),
-    };
-    let mut chars = name.chars().peekable();
-    while let Some(c) = chars.next() {
-        let close = match c {
-            '{' => Some('}'),
-            '@' => Some('@'),
-            _ => None,
-        };
-        if let Some(close) = close {
-            for inner in chars.by_ref() {
-                if inner == close {
-                    break;
-                }
-            }
-            shape.push('#');
-        } else if c.is_ascii_digit() {
-            while chars.peek().is_some_and(char::is_ascii_digit) {
-                chars.next();
-            }
-            shape.push('#');
-        } else {
-            shape.push(c);
-        }
-    }
-    shape
-}
-
-/// Each stage project a pipeline template names, with the inputs it takes from
-/// earlier stages: for each, the projects that may produce it and the empty
-/// values it holds where the pipeline starts. Projects are in the order the
-/// template first names them.
-///
-/// An input is piped when any stage of the project binds it `from` another
-/// stage. Where another stage of the same project binds it to a fixed
-/// external instead, that external is the input's empty value.
-pub fn pipeline_wiring(template: &str) -> Result<Vec<(PathBuf, Vec<PipedInput>)>> {
+/// Each stage project a pipeline template names, in the order the pins list
+/// them: those of the stages outside any block, then those of the blocks'
+/// stages, each where the template first names it.
+pub fn pipeline_projects(template: &str) -> Result<Vec<PathBuf>> {
     let manifest = PipelineManifest::parse(template).context("the pipeline template")?;
-    // Which project runs each kind of stage.
-    let mut project_of_shape = BTreeMap::new();
-    for (_, stage) in manifest.stage_decls() {
-        project_of_shape.insert(stage_shape(&stage.name), PathBuf::from(&stage.project));
-    }
-
-    let mut producers: BTreeMap<(PathBuf, String), BTreeSet<String>> = BTreeMap::new();
-    let mut fixed: BTreeMap<(PathBuf, String), BTreeSet<String>> = BTreeMap::new();
-    for (_, stage) in manifest.stage_decls() {
-        let project = PathBuf::from(&stage.project);
-        for (param, binding) in &stage.inputs {
-            let key = (project.clone(), param.clone());
-            match binding {
-                BindingDecl::From { from, first } => {
-                    for producer in std::iter::once(from).chain(first) {
-                        let producer_project = project_of_shape
-                            .get(&stage_shape(producer))
-                            .with_context(|| {
-                                format!("the pipeline template binds `{param}` from `{producer}`, which is no stage of it")
-                            })?;
-                        producers
-                            .entry(key.clone())
-                            .or_default()
-                            .insert(project_name(producer_project)?);
-                    }
-                }
-                BindingDecl::Input { input, .. } => {
-                    if let Some(values) = manifest.values.get(input) {
-                        fixed
-                            .entry(key)
-                            .or_default()
-                            .extend(values.iter().map(|value| value.commitment.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    // Projects in the order the pins have always listed them, which a
-    // procedure's id is over: those of the stages outside any block, then
-    // those of the blocks' stages.
     let mut projects: Vec<PathBuf> = Vec::new();
     for outside in [true, false] {
         for (block, stage) in manifest.stage_decls() {
@@ -401,72 +262,59 @@ pub fn pipeline_wiring(template: &str) -> Result<Vec<(PathBuf, Vec<PipedInput>)>
             }
         }
     }
-    Ok(projects
-        .into_iter()
-        .map(|project| {
-            let piped_inputs = producers
-                .iter()
-                .filter(|((of, _), _)| *of == project)
-                .map(|(key, producers)| PipedInput {
-                    name: key.1.clone(),
-                    producers: producers.iter().cloned().collect(),
-                    empty_values: fixed
-                        .get(key)
-                        .map(|values| values.iter().cloned().collect())
-                        .unwrap_or_default(),
-                })
-                .collect();
-            (project, piped_inputs)
+    Ok(projects)
+}
+
+/// Raster's root over a run input's values, as a claim's header states it:
+/// the values' commitments in order, each 32 bytes of hex.
+pub fn input_root(commitments: &[String]) -> Result<String> {
+    let leaves = commitments
+        .iter()
+        .map(|commitment| {
+            parse_id(commitment)
+                .map(|value| tree::input_leaf(&value))
+                .with_context(|| format!("`{commitment}` is no 32-byte commitment"))
         })
-        .collect())
+        .collect::<Result<Vec<_>>>()?;
+    Ok(hex::encode(tree::root(&leaves)))
 }
 
-/// The inputs a run gives each stage project a pipeline template names: those
-/// bound to a run input the template gives no value. Everything else a stage
-/// loads is an earlier output or what an import wrote once.
-pub fn pipeline_run_inputs(template: &str) -> Result<BTreeMap<PathBuf, BTreeSet<String>>> {
-    let manifest = PipelineManifest::parse(template).context("the pipeline template")?;
-    let mut run_inputs: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
-    for (_, stage) in manifest.stage_decls() {
-        for (param, binding) in &stage.inputs {
-            let BindingDecl::Input { input, .. } = binding else {
-                continue;
-            };
-            if !manifest.values.contains_key(input) {
-                run_inputs
-                    .entry(PathBuf::from(&stage.project))
-                    .or_default()
-                    .insert(param.clone());
-            }
-        }
-    }
-    Ok(run_inputs)
+/// How a procedure's pipeline is wired, from the pipeline its runs are made
+/// of: the template of its kind over its models' segments, without the source
+/// stage for a procedure that takes its prompt as given.
+///
+/// Raster's digest of the pipeline's structure: for each stage its program,
+/// and for each input the one earlier stage or the one run input value it is.
+/// It is the same for every run of the procedure, and Raster's checks hold a
+/// claim's checkpoints to it. And the run inputs an import gives: the models'
+/// data and the values a pipeline starts from, each as a claim's header
+/// states it. Every other run input is a run's own, and a claim posts it.
+pub fn pipeline_wiring(pipeline: &str) -> Result<(String, Vec<PinnedInput>)> {
+    let manifest = PipelineManifest::parse(pipeline).context("the procedure's pipeline")?;
+    Ok((
+        hex::encode(manifest.structure_digest(Path::new(""))?),
+        pinned_inputs(&manifest)?,
+    ))
 }
 
-/// The inputs each stage project a pipeline template names is given from fixed
-/// data, with every commitment the template gives each: a run input whose
-/// values are in the template, one for a plain input and one per layer for a
-/// family. These are the model's data and whatever else an import writes
-/// once.
-pub fn pipeline_pinned_inputs(
-    template: &str,
-) -> Result<BTreeMap<PathBuf, BTreeMap<String, BTreeSet<String>>>> {
-    let manifest = PipelineManifest::parse(template).context("the pipeline template")?;
-    let mut pinned: BTreeMap<PathBuf, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
-    for (_, stage) in manifest.stage_decls() {
-        for (param, binding) in &stage.inputs {
-            let BindingDecl::Input { input, .. } = binding else {
-                continue;
-            };
-            if let Some(values) = manifest.values.get(input) {
-                pinned
-                    .entry(PathBuf::from(&stage.project))
-                    .or_default()
-                    .entry(param.clone())
-                    .or_default()
-                    .extend(values.iter().map(|value| value.commitment.clone()));
-            }
-        }
-    }
-    Ok(pinned)
+/// The run inputs a pipeline gives values for: what an import wrote once. In
+/// name order, which is the order a claim's header lists its inputs in.
+fn pinned_inputs(manifest: &PipelineManifest) -> Result<Vec<PinnedInput>> {
+    manifest
+        .values
+        .iter()
+        .map(|(name, values)| {
+            let commitments: Vec<String> = values
+                .iter()
+                .map(|value| value.commitment.clone())
+                .collect();
+            Ok(PinnedInput {
+                name: name.clone(),
+                len: u32::try_from(commitments.len())
+                    .with_context(|| format!("the input `{name}` has too many values"))?,
+                root: input_root(&commitments)
+                    .with_context(|| format!("the input `{name}` of the pipeline template"))?,
+            })
+        })
+        .collect()
 }

@@ -251,7 +251,7 @@ pub(super) fn run_relay_scenario(
         );
     }
     ensure!(
-        contract.lines.len() == 10,
+        contract.lines.len() == 12,
         "the contract checks of a relay claim did not reach the Raster run"
     );
     // A claim whose first output is not the one its relay was built on is

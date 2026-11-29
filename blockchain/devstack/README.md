@@ -133,33 +133,43 @@ what it holds.
 [The blockchains](../../docs/blockchain/overview.md#starting-from-the-blockchains) says what
 each of these checks.
 
-## Point at a fault no replay shows
+## Show a fault no replay shows
 
-Before replaying anything, a challenger asks of the fetched claim whether
-every checkpoint names an approved program and whether every input a stage
-takes from an earlier one is that stage's output:
+Before replaying anything, a challenger holds the fetched claim to its
+pipeline's structure with Raster's checks, and proves what they find:
 
 ```bash
+iwebs challenge build --specification specification.toml \
+  --submission fetched/claim_submission.json --prove-wiring
 iwebs claim audit --submission fetched/claim_submission.json \
-  --specification specification.toml --calls calls.json
+  --specification specification.toml --wiring-proof <wiring_proof.bin> --calls calls.json
 iwebs test devstack submit fault --calls calls.json --call <n>
 ```
 
-The audit runs nothing and prints each fault with the number of the call that
-points at it. The contract checks the call against the claim's own
-checkpoints and holds the claim void (`voided(claimId)`); there is no
-challenge to post and nothing for the claimer to answer.
+`challenge build` prints `wiring: no fault`, or the fault and where the
+wrapped proof is. It needs a prover and Docker for the proof. The audit runs
+nothing: it asks what a contract judges itself (that every stage's input list
+can be read, and that each record is read from the check the result stage
+read) and whether the proof is of this claim, and prints each fault with the
+number of the call that shows it. The contract verifies the proof, or reads
+the claim's own checkpoints, and holds the claim void (`voided(claimId)`);
+there is no challenge to post and nothing for the claimer to answer.
+`iwebs evm wiring-proof --receipt <wiring_proof.bin>` alone prints what a
+contract is given and what it reads from the journal.
 
 To have such a claim, make the lie with `iwebs test corrupt-claim --submission ...
---fault program` or `--fault input`, then post and submit it as above.
+--fault program`, `--fault input` or `--fault arrangement [--input <name>]`,
+then post and submit it as above. The last gives a stage a value every
+challenger holds in a place the pipeline does not give it, such as another
+layer's weights.
 
-Two more lies are ones a replay shows, and an audit finds nothing in them.
-`--fault arrangement [--input <name>]` gives a stage a value the claim may
-name in a place the pipeline does not give it, such as another layer's weights.
-`--fault verdict --stage <the last check>`, on a claim built with claimed
-ids that are not the model's (`claim build --output-ids`), states its
-record valid. Post and submit each as above, fetch it, and `challenge build
---submission` replays the stage on the inputs its checkpoint names.
+Two more lies are ones a replay shows, and neither Raster's checks nor an
+audit finds anything in them. `--fault output` (the default) states another
+output for a stage. `--fault verdict --stage <the last check>`, on a claim
+built with claimed ids that are not the model's (`claim build --output-ids`),
+states its record valid. Post and submit each as above, fetch it, and
+`challenge build --submission` replays the stage on the inputs its checkpoint
+names.
 
 ## Answer a challenge with a fault proof
 
@@ -182,7 +192,9 @@ a built IWEBS, and a deployment made before a Raster update refuses proofs
 made after it. Deploy again.
 
 `just contracts-test` runs the contract's own test of this on a real proof
-kept in `blockchain/contracts/test/fault_proof.json`. It needs Docker and no blockchain.
+kept in `blockchain/contracts/test/fault_proof.json`, and of `voidClaim` on a
+real wiring proof kept in `wiring_proof.json` beside it. It needs Docker and
+no blockchain.
 
 ## Check the contracts against IWEBS
 
@@ -193,8 +205,9 @@ iwebs test devstack replay challenge --specification specification.toml \
 ```
 
 `iwebs test devstack replay faults --specification specification.toml --submission
-fetched/claim_submission.json` does the same for the two on-the-spot calls:
-every question the audit asks, asked of the contract.
+fetched/claim_submission.json [--wiring-proof <wiring_proof.bin>]` does the
+same for the on-the-spot call: every question the audit asks, asked of the
+contract.
 
 `iwebs test devstack replay` is the contracts' test. It asks `iwebs claim check` (or `iwebs
 challenge check`) and the contract about the same submission, then about one

@@ -66,6 +66,9 @@ const CHECK_OF: &[(&str, &str)] = &[
     ("NoCheck", "submission: records and results"),
     ("NotACheck", "submission: records and results"),
     ("AnotherStatedRecord", "submission: records and results"),
+    ("MalformedHeader", "submission: Raster's header"),
+    ("MissingPinnedInput", "submission: Raster's header"),
+    ("InputNotPosted", "submission: Raster's header"),
     ("NotTheCheckpoint", "challenge: of the claim's checkpoint"),
     (
         "UnapprovedProgram",
@@ -556,6 +559,58 @@ pub fn claim(
         false,
         None,
     )?;
+    // Raster's header is made of the procedure and of what was posted. A
+    // run's own input over a value the claim did not post, the import's
+    // input given values of the claim's own, the inputs out of their order,
+    // and one the procedure registers left out: each makes no header.
+    let inputs = honest["raster"]["inputs"]
+        .as_array()
+        .context("the claim names no run inputs")?;
+    let own = inputs
+        .iter()
+        .position(|input| input["values"].as_array().is_some_and(|v| !v.is_empty()))
+        .context("the claim gives no run input a value")?;
+    let registered = inputs
+        .iter()
+        .position(|input| input["values"].as_array().is_none_or(|v| v.is_empty()))
+        .context("the claim names no input the procedure registers")?;
+    let posted_value = inputs[own]["values"][0].clone();
+    case(
+        "unposted-input",
+        &|s| s["raster"]["inputs"][own]["values"][0] = hex_of("44"),
+        None,
+        false,
+        None,
+    )?;
+    case(
+        "own-values-for-the-imports",
+        &|s| s["raster"]["inputs"][registered]["values"] = json!([posted_value]),
+        None,
+        false,
+        None,
+    )?;
+    case(
+        "inputs-out-of-order",
+        &|s| {
+            if let Some(inputs) = s["raster"]["inputs"].as_array_mut() {
+                inputs.swap(0, 1);
+            }
+        },
+        None,
+        false,
+        None,
+    )?;
+    case(
+        "import-input-left-out",
+        &|s| {
+            if let Some(inputs) = s["raster"]["inputs"].as_array_mut() {
+                inputs.remove(registered);
+            }
+        },
+        None,
+        false,
+        None,
+    )?;
     // The host signs what the blobs hold when no output is read: no records.
     case(
         "records-not-stated",
@@ -798,6 +853,7 @@ pub fn faults(
     layer: &dyn PostingLayer,
     specification: &Path,
     path: &Path,
+    wiring_proof: Option<&Path>,
 ) -> Result<()> {
     let mut replay = Replay::default();
 
@@ -811,14 +867,15 @@ pub fn faults(
         submission_path: path.to_path_buf(),
         specification_path: specification.to_path_buf(),
         pins_path: None,
+        wiring_proof_path: wiring_proof.map(Path::to_path_buf),
     })?;
     procedure_definition::write_json(
         &path.with_file_name("replay-audit-calls.json"),
         &audit.calls,
     )?;
     println!("checkpoints: {}", audit.checkpoints);
-    println!("programs approved: {}", audit.programs_approved);
-    println!("inputs held to their origin: {}", audit.inputs_linked);
+    println!("input lists read: {}", audit.input_lists_read);
+    println!("records held to their check: {}", audit.records_held);
     println!("faults: {}", audit.faults.len());
     let calls = &audit.calls;
     let void_of = |call: &Value| call["expected"]["void"].as_str().map(String::from);

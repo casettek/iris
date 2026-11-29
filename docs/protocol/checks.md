@@ -25,7 +25,7 @@ A contract judges a claim by the registered procedure the claim names
 (`Procedure`, see [data availability and the registry](availability.md)):
 the [procedure kind](procedure-kinds.md), that procedure kind's stage programs, one model per
 inference the procedure kind makes, and the contract's own parameters. The first
-three are the pins, a file, `contract_pins.json` (version 8):
+three are the pins, a file, `contract_pins.json` (version 9):
 
 | Field | Meaning |
 | --- | --- |
@@ -38,18 +38,24 @@ the import's `manifest.json`. `iwebs claim pins --specification <file> --out <fi
 those of the specification's procedure kind over the models it names, from their imports and
 the stage projects' locks as they are when it runs.
 
-**The program entry** is true of the stage programs whatever model they run,
-but for the pinned values of the inputs that hold a model's data. Two models
-of one family under one procedure kind differ in those alone.
+**The program entry** is true of the stage programs whatever model they run.
 
 | Value | Where it comes from |
 | --- | --- |
 | The approved stage programs | The `program_commitment` each stage's `Raster.lock` holds at import time |
-| Each program's piped inputs | The pipeline template: an input is piped when any stage of the program takes it `from` another stage |
-| For each piped input, the programs that may produce it | The pipeline template |
-| For each piped input, the empty values it may hold | The import's values the pipeline's first stages are given in its place |
-| Each program's run inputs | The pipeline template: an input bound to a run input the template gives no value. A checkpoint may name for such an input only a value the claim posted ([availability](availability.md#what-is-posted-and-what-is-not)) |
-| Each program's pinned inputs, with the commitments each may hold | The pipeline template: an input bound to a run input whose values the import gives, one commitment for a plain input and one per layer for a family. A checkpoint may name nothing else for such an input ([the blockchains](../blockchain/overview.md#the-ways-to-challenge-a-claim)) |
+
+**How the programs are wired** is not in the pins. It is the procedure's, made
+when the procedure is, from the pipeline its runs are made of: the template of
+its kind over its models' segments, without the source stage for a procedure
+that takes its prompt as given (`pipeline_wiring`).
+
+| Value | Where it comes from |
+| --- | --- |
+| The structure digest | Raster's digest of the pipeline's structure: for each stage its program, and for each input the one earlier stage or the one run input value it is. The same for every run of the procedure |
+| The registered inputs, each with its length and root | The run inputs an import gives: the model's data, and the values a pipeline starts from. The root is Raster's, over the values' commitments in order: one value for a plain input, one per layer for a family |
+
+Every other run input is a run's own, and a claim posts it
+([availability](availability.md#what-is-posted-and-what-is-not)).
 
 **A model entry** is true of one model.
 
@@ -101,11 +107,33 @@ boundary a Raster run of that stage is bound to:
 | `stage` | The stage's name |
 | `program_commitment` | The program id the stage project has locked: the program a Raster replay of the stage runs |
 | `input_commitment` | SHA-256 of the stage's `input_manifest.json` |
-| `input_sources` | For each input taken from an earlier stage, that stage's position in the list |
+| `input_sources` | For each input taken from an earlier stage, that stage's position in the list. A pointer for whoever reads the list, and not part of what a claim commits to: the structure says which stage each input comes from |
 | `output_commitment` | The output's structural commitment |
 | `output_sha256` | SHA-256 of the stage's `output.bin` |
 
 `claim build` runs the stages natively and does not run Raster. It still commits
+to what the boundary would be if every stage had run as Raster, so a challenger
+can replay any one stage in Raster from the claimer's own boundary and show
+where it leaves what the claimer committed for the next.
+
+The commitment is Raster's own: its leaf for each checkpoint, and its root over
+them. Over the root is Raster's header of the claim, which also names the
+structure, a root for each run input over that input's values, and the result
+stage with its outputs. A claim does not state the header. A contract makes it
+(`ClaimSubmission::header`):
+
+| Part of the header | Where a contract takes it from |
+| --- | --- |
+| The structure digest | The procedure |
+| An input the procedure registers | The procedure: its length and root |
+| Any other input | The values the claim gives for it, each of which must be one the claim posted |
+| The result stage and its outputs | The claim |
+| The checkpoint count and root | The claim |
+
+So a claim cannot have a header of another structure, of other model data, or
+over a value it did not post, and everything under the header is something a
+challenger holds. The header's hash is Raster's claim digest, which a proof of
+Raster's check program names.
 to what the boundary would be if every stage had run as Raster, so a challenger
 can replay any one stage in Raster from the claimer's own boundary and show
 where it leaves what the claimer committed for the next. No pipeline-wide Raster
@@ -234,40 +262,50 @@ checkpoint is false is disputed like any other stage.
 A challenge is about one stage. The challenger presents the claim's checkpoint
 list and the checkpoints it points at, and the contract holds each to what the
 claim committed: the list to `checkpoints_root`, a checkpoint to its place in
-the list. A challenger cannot state a program, a boundary or a producer of its
-own. Two comparisons follow, with no replay. They are the same for a claim
-with a source or forms: `source` and `result` are stages like the others, with
-approved programs and piped inputs, so a challenger disputes them the same
-way.
+the list. A challenger cannot state a program or a boundary of its own. A
+challenge of a stage's output is admitted when the program its checkpoint
+names is an approved one; a stage that names another is not a matter for a
+replay.
 
-- **The stage's program is approved.** If the program id the claimer's own
-  checkpoint names is in the approved set, the challenge is an ordinary disputed
-  one and a defender must answer it. If it is not, or the checkpoint names no
-  program, the claim is void.
-- **The stage's inputs are earlier outputs.** A stage keeps its own store, so
-  nothing inside it can tell where an input came from: a made-up input can carry
-  the labels a real one does. Without this comparison a claimer could run every
-  stage honestly on inputs no earlier stage produced, and no replay would show
-  it. For one piped input of the stage, the commitment the stage loaded it by
-  must be the output commitment of the checkpoint the stage's own checkpoint
-  names as its producer, that checkpoint must be earlier in the list, and its
-  program must be one that may produce the input. Or the input holds one of its
-  pinned empty values. Otherwise the claim is void.
+## What voids a claim with no replay
 
-The second comparison reads the stage's `input_manifest.json`, held to the
-checkpoint's `input_commitment`. It must be exactly the canonical encoding of
-what it holds: a repeated name, an extra field or other spacing voids the claim,
-so that no two readers can take one input list for different inputs. Its names
-and fields must also be plain text, printable ASCII with no quote and no
-backslash: the EVM contract reads the list byte by byte and unescapes nothing.
+A replay runs the program a checkpoint names on the inputs it names. It says
+nothing of whether that is the program that should run, or whether those
+inputs came from where the pipeline takes them. Three things void a claim on
+the spot, each shown by anyone, in one call (`voidClaim`,
+[the blockchains](../blockchain/overview.md#the-ways-to-challenge-a-claim)).
 
-Both comparisons are on the EVM contract as one call, `voidClaim`
-([the blockchains](../blockchain/overview.md#the-ways-to-challenge-a-claim)).
+- **Raster's proof that the claim is wired wrongly.** Raster's check program
+  holds a claim's checkpoints to the pipeline's structure, and a proof of it
+  states the first fault: a stage ran another program, a stage loaded an input
+  from somewhere other than the structure says, the list of stages is not the
+  pipeline's, or the result is not the result stage's output. The proof names
+  the claim by its digest. A contract verifies it and reads that it states a
+  fault of this claim (`wiring_proof_is_of`); which fault is not read. A stage
+  keeps its own store, so nothing inside it can tell where an input came
+  from, and without this a claimer could run every stage honestly on inputs no
+  earlier stage produced.
+- **A stage's input list cannot be read** (`check_readable`). The list is the
+  stage's `input_manifest.json`, held to the checkpoint's `input_commitment`.
+  It must be exactly the canonical encoding of what it holds: a repeated
+  name, an extra field or other spacing voids the claim, so that no two
+  readers can take one input list for different inputs. Its names and fields
+  must be plain text, printable ASCII with no quote and no backslash: the EVM
+  contract reads the list byte by byte and unescapes nothing. And each entry
+  must be a SHA-256 commitment in an encoding Raster has. Raster's proofs
+  begin from its authorization program reading this list, and that program
+  stops on one it cannot read, so nothing could be proven of such a stage.
+- **A record is read from another check** (`check_read_check`). A contract
+  takes a claim's record from the check its result stage read, at the
+  position the claim's records name. The result stage is too short to be
+  disputed, so the position is held: the checkpoint there must have produced
+  what the result stage's input list holds for that input. Raster's proof
+  holds the result stage to the stage the structure gives it, so a position
+  that passes is a stage with that stage's output.
 
-Which earlier stage is the right producer is not the contract's to judge. Every
-output says which step produced it, and the consuming stage checks that against
-the schedule. The contract holds only that the input is a real earlier output of
-the right kind.
+Which value a stage should load is Raster's to judge, by the structure, and
+no longer the stages' alone: the structure names the one earlier stage or the
+one run input value each input is.
 
 ## The encodings a contract recomputes
 
@@ -280,17 +318,21 @@ lists after a 32-bit count; a hash as a byte 1 and its 32 bytes, or a byte 0
 when the field is empty. Everything is SHA-256. The code is
 `procedure_definition::encoding`.
 
-- **A checkpoint's hash** (`checkpoint_hash`): tag `iris/checkpoint/v1`, the
-  stage name, the program id, the input manifest hash, the producers in name
-  order (each a name and a position), and the two output commitments.
-- **The checkpoint list** (`checkpoints_root`): a tree of depth 20 over the
-  checkpoint hashes in order. A leaf is `SHA-256(0 || hash)`, a node
-  `SHA-256(1 || left || right)`, an empty position 32 zero bytes. The
-  commitment is the tag `iris/checkpoints/v1`, the count and the tree's root.
-  One checkpoint opens at its position with 20 hashes
+- **A checkpoint's hash** (`checkpoint_hash`) is Raster's leaf for it: the
+  SHA-256 of the tag `raster/pipeline/checkpoint/v1` and the checkpoint in
+  Raster's encoding, which is the stage name, the program id, the input
+  manifest hash and the two output commitments. This one and the next two are
+  Raster's encodings and not the scheme above; `RasterClaim.sol` writes them.
+- **The checkpoint list** (`checkpoints_root`) is Raster's root over the
+  checkpoint hashes in order. A node is `SHA-256(level || left || right)`,
+  and the tree is as deep as the count needs, so the count is held beside the
+  root. One checkpoint opens at its position with one hash per level
   (`verify_checkpoint_opening`); the host's `CheckpointHashes` makes the same
   comparison with the whole list in hand.
-- **A procedure's id** (`Procedure::id`): tag `iris/procedure/v4`
+- **Raster's claim digest** (`ClaimSubmission::claim_digest`) is the SHA-256
+  of the header in Raster's encoding. A run input's root is over
+  `SHA-256("raster/pipeline/input/v1" || commitment)` of each value.
+- **A procedure's id** (`Procedure::id`): tag `iris/procedure/v5`
   and every field in the order it is declared, then the kind's arrangement
   (the result program, each inference's result input, whether the result
   states an agreement, each inference's relay) and the relay recipe the
@@ -351,12 +393,9 @@ digest in `fault_bundle.json`.
 
 Only a differing output is a matter for a replay (`settlement`). A replay runs
 the claimer's own program on the claimer's own inputs, so it says nothing about
-either. A claim that names another program is settled by the program
-comparison. A claim that ran a stage on other inputs than the challenger did is
-not settled by the challenger's own replay: the link comparison voids it when an
-input taken from an earlier stage is not that stage's output, and otherwise the
-stage's own checks judge the input, and what is left to dispute is whether the
-claimed output follows from the claimer's inputs.
+either. A claim that names another program, or that ran a stage on other
+inputs than the pipeline gives it, is not settled by a replay: Raster's checks
+say so of the claim and the structure, and a proof of them voids it.
 
 ## Running the checks
 
@@ -373,9 +412,12 @@ data-availability layer: the stand-in directory (`--da-dir`, default
 `IWEBS_DA_DIR` or `~/.cache/iwebs/stub-celestia`), or a Celestia node when
 `IWEBS_CELESTIA_RPC` is set and no directory is given. It makes the procedure and procedure kind checks,
 the submission checks, the availability check and the challenge-time
-comparisons, the link comparison for every piped input of every stage. It
-prints eight lines for a `verify-single` claim and nine for a `verify-consensus` one, which
-has a statement line per inference. `--registry <file>` judges the claim by the
+comparisons: that every stage's input list can be read, and that each record
+is read from the check the result stage read. It prints eleven lines for a
+`verify-single` claim and twelve for a `verify-consensus` one, which has a
+statement line per inference. How the stages are wired is not asked here:
+`iwebs challenge build --submission` holds a fetched claim to the structure
+with Raster's checks. `--registry <file>` judges the claim by the
 procedure it names in that registry; without it, by the one the specification
 and the pins describe. `--submitted-at <seconds>` sets when the claim is taken
 to be submitted.

@@ -9,7 +9,8 @@ use anyhow::{ensure, Context, Result};
 use inference_manifest::ModelManifest;
 use procedure_definition::generation::GenerationProcedure;
 use procedure_definition::pins::{
-    ContractPins, RequiredOrigin, RequiredParameters, RequiredSource, CONTRACT_PINS_JSON,
+    pipeline_wiring, ContractPins, RequiredOrigin, RequiredParameters, RequiredSource,
+    CONTRACT_PINS_JSON,
 };
 use procedure_definition::registry::Procedure;
 use procedure_definition::{read_json, read_specification, ProcedureKind, Specification};
@@ -158,13 +159,27 @@ pub fn procedure_of(
             }
         }
     };
+    // The pipeline a run of the procedure is made of: its kind's template
+    // over the imports' segments, and without the source stage when the
+    // prompt is taken as given, as run preparation renders it.
+    let origin = required_origin(specification);
+    let segments: Vec<&str> = imports
+        .iter()
+        .map(|(_, _, segment)| segment.as_str())
+        .collect();
+    let mut pipeline = procedure_kind.pipeline_template(&segments)?;
+    if origin.source.is_none() {
+        pipeline = crate::pipeline_run::without_source_stage(&pipeline)?;
+    }
+    let wiring = pipeline_wiring(&pipeline)?;
     Ok(Some(Procedure::of(
         pins,
         RequiredParameters {
             raw_prompt: specification.raw_prompt,
             max_new_tokens: specification.max_new_tokens,
         },
-        required_origin(specification),
+        origin,
+        wiring,
     )))
 }
 

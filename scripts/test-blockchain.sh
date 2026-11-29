@@ -190,12 +190,13 @@ submitted() {
     expect "$1.arrival.json" '"accepted": true'
 }
 
-# audited <fetched dir> <specification> <faults>: every on-the-spot question
-# asked of the contract, which answers each as IWEBS does and holds this many
-# faults.
+# audited <fetched dir> <specification> <faults> [wiring proof]: every fault
+# that can be shown of the claim with no replay asked of the contract, which
+# answers each as IWEBS does and holds this many faults. With a wiring proof,
+# that is one of the faults shown.
 audited() {
     "$iwebs" test devstack replay faults --specification "$2" \
-        --submission "$1/claim_submission.json" | tee "$1.faults.log"
+        --submission "$1/claim_submission.json" ${4:+--wiring-proof "$4"} | tee "$1.faults.log"
     if [ "$3" = none ]; then
         expect "$1.faults.log" '"faults": 0}'
     else
@@ -216,16 +217,36 @@ honest_claim() (
     audited "$out/$1-fetched" "$specification" none
 )
 
-# voided_lie <name> <source claim> <specification> <expected fault> <corrupt arguments>
-voided_lie() (
+# wired_lie <name> <source claim> <specification> <corrupt arguments>: a claim
+# wired otherwise than the pipeline wires its stages. The contract takes it,
+# and nothing it judges itself is wrong with it. Raster's checks find the
+# checkpoint that lies, their proof is made and wrapped, and the contract
+# voids the claim on it.
+wired_lie() (
     set -euo pipefail
-    local name=$1 claim specification=$3 fault=$4
+    local name=$1 claim specification=$3
     claim=$(cat "$out/$2.submission")
-    shift 4
+    shift 3
     "$iwebs" test corrupt-claim --submission "$claim" --claimer "$(address "$name")" --output "$out/$name-lie" "$@"
     submitted "$out/$name-lie/claim_submission.json" "$specification"
     "$iwebs" claim fetch --submission "$out/$name-lie/claim_submission.json" --specification "$specification" --out "$out/$name"
-    audited "$out/$name" "$specification" "$fault"
+    mkdir -p "$out/$name-challenge"
+    cd "$out/$name-challenge"
+    # The build proves the fault before it runs anything. It goes on to
+    # replay a claim whose every value a challenger holds, and stops at one
+    # that names a value nobody holds: either way the proof is what is used.
+    "$iwebs" challenge build --specification "$specification" \
+        --submission "$out/$name/claim_submission.json" --prove-wiring > build.log 2>&1 || true
+    grep '^wiring' build.log
+    expect build.log "wiring fault at checkpoint"
+    local proof
+    proof=$(sed -n 's/^wiring proof: \(.*\) ([0-9.]*s)$/\1/p' build.log | tail -1)
+    [ -f "$proof" ] || {
+        echo "no wiring proof was written" >&2
+        tail -5 build.log >&2
+        exit 1
+    }
+    audited "$out/$name" "$specification" Wiring "$proof"
 )
 
 # replayed_lie <name> <source claim> <specification> <stage> <must replay: yes|no>
@@ -300,23 +321,25 @@ step blockchain-honest "honest claim: taken, and every question refused" \
     honest_claim honest "$small_specification"
 
 stage=prompt_check_p1
-step blockchain-void-program "unapproved program: voided on the spot" \
-    voided_lie void-program honest "$small_specification" UnapprovedProgram --stage $stage --fault program
-step blockchain-void-piped "input not its producer's output: voided on the spot" \
-    voided_lie void-piped honest "$small_specification" NotAnEarlierOutput --stage $stage --fault input
-step blockchain-void-pinned "input not a pinned commitment: voided on the spot" \
-    voided_lie void-pinned honest "$small_specification" NotAPinnedValue --stage $stage --fault input --input tokenizer
-step blockchain-void-posted "input not a posted value: voided on the spot" \
-    voided_lie void-posted honest "$small_specification" NotAPostedValue --stage $stage --fault input --input marks
+step blockchain-wired-program "another program: voided by Raster's proof" \
+    wired_lie wired-program honest "$small_specification" --stage $stage --fault program
+step blockchain-wired-piped "input not its producer's output: voided by Raster's proof" \
+    wired_lie wired-piped honest "$small_specification" --stage $stage --fault input
+step blockchain-wired-pinned "input not the import's: voided by Raster's proof" \
+    wired_lie wired-pinned honest "$small_specification" --stage $stage --fault input --input tokenizer
+step blockchain-wired-posted "input not a posted value: voided by Raster's proof" \
+    wired_lie wired-posted honest "$small_specification" --stage $stage --fault input --input marks
+# A value every challenger holds, in another place. The old rules passed
+# these and a replay had to show them. The other three of the kind (another
+# range's marks, another stage's output, the empty value) are found by the
+# same checks in the parity gate, and are not proven again here.
+step blockchain-wired-layer "another layer's weights: voided by Raster's proof" \
+    wired_lie wired-layer honest "$small_specification" --stage range_p1_l2 --fault arrangement --input layer
 
-step blockchain-arranged-pinned "another layer's weights: challenged by a replay" \
-    replayed_lie arranged-pinned honest "$small_specification" range_p1_l2 yes yes --fault arrangement --input layer
-step blockchain-arranged-posted "another range's marks: challenged by a replay" \
-    replayed_lie arranged-posted honest "$small_specification" $stage yes no --fault arrangement --input marks
-step blockchain-arranged-piped "another stage's output: challenged by a replay" \
-    replayed_lie arranged-piped honest "$small_specification" $stage yes no --fault arrangement --input bound
-step blockchain-arranged-empty "empty value for an earlier output: challenged by a replay" \
-    replayed_lie arranged-empty honest "$small_specification" $stage yes no --fault arrangement --input previous
+# A lie about what a stage's program gives: wired as the pipeline is, and
+# settled by a replay of the stage.
+step blockchain-output "another output: challenged by a replay" \
+    replayed_lie output honest "$small_specification" range_p1_l2 yes yes
 
 forged_verdict() {
     local check
@@ -334,8 +357,8 @@ if [ -f "$relay_specification" ]; then
         build_claim relay-honest "$relay_specification"
     step blockchain-relay-honest "relay: taken, and every question refused" \
         honest_claim relay-honest "$relay_specification"
-    step blockchain-relay-arranged "relay, another range's marks in the second inference: challenged by a replay" \
-        replayed_lie relay-arranged relay-honest "$relay_specification" m1_prompt_check_p1 yes no --fault arrangement --input marks
+    step blockchain-relay-wired "relay, another range's marks in the second inference: voided by Raster's proof" \
+        wired_lie relay-wired relay-honest "$relay_specification" --stage m1_prompt_check_p1 --fault arrangement --input marks
 else
     echo "the parity run has no relay scenario at $relay_specification: run the parity gate again" >&2
     failed=1
@@ -344,8 +367,10 @@ fi
 if [ -n "$real_specification" ]; then
     step blockchain-real-claims "real model: an honest claim and one of other ids built" \
         build_claims real- "$real_specification"
-    step blockchain-real-arranged "real model, another layer's weights: challenged by a replay" \
-        replayed_lie real-arranged real-honest "$real_specification" range_p0_l1 yes no --fault arrangement --input layer
+    # No wiring proof of a real model's claim is made here: the proof is of
+    # the whole checkpoint list, and the small model's stands for it.
+    step blockchain-real-output "real model, another output: challenged by a replay" \
+        replayed_lie real-output real-honest "$real_specification" range_p0_l1 yes no
     step blockchain-real-verdict "real model, forged verdict: challenged by a replay" \
         forged_verdict real-verdict real-other-ids "$real_specification" yes
 fi
