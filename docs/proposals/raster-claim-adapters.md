@@ -200,7 +200,7 @@ applies.
    (`wiring_proof.json`) and the two rules a contract judges itself.
 4. **What was left to go.** Built. The parity gate holds `challenge build` to ending at
    each of the eight wiring faults with no stage run, and the blockchain tier to proving
-   six of them from there.
+   six of them from there, and a seventh of its own: a stage left out.
 
 ## Later: Raster's defence proof
 
@@ -215,5 +215,5 @@ three proofs wrapped as one. It is not part of the steps above.
 - **Two commitments to one output** is as before: Raster's leaf holds both, its wiring check
   reads one and a dispute reads the other.
 - **Short stages** are as before.
-- **No lying claim tests the two kept rules on the blockchains.** They are held by the Rust
-  tests and the contracts' own, and an honest claim is asked every such question.
+- **No wiring proof of a real model's claim** has been made
+  ([what is open](../protocol/open.md)).

@@ -74,12 +74,11 @@ decided. The last is what Raster would have to change.
   ones Raster had before (`blockchain/rules/src/checks/stage_dispute.rs`),
   where Raster now wraps the fault proof in a defence proof.
 - **No wiring proof of a real model's claim.** The proofs made are of the
-  small test models' claims, of 87 and 262 checkpoints. The proof is of the
-  whole checkpoint list, so its cost grows with the list.
-- **No lying claim tests the two rules a contract judges itself on the
-  blockchains.** An input list that cannot be read, and a record read from
-  another check, are held by the Rust tests and the contracts' own, and an
-  honest claim is asked every such question.
+  small test models' claims, of 87 and 262 checkpoints, in 17 to 28 seconds
+  each. The proof opens a few checkpoints of the list and reads one stage's
+  input list, and nothing of the model. The claims of the real models kept
+  here have 147 to 348 checkpoints, so one of them should take as long. None
+  has been made.
 - **The constants are run inputs.** The empty values a pipeline starts from
   (`no_source`, `empty_prompt`, `empty_sequence`, `no_claim`) are run inputs
   the import gives, and a procedure pins their commitments. Raster's advice is
@@ -106,9 +105,10 @@ decided. The last is what Raster would have to change.
 
 ## Open in the tools
 
-- **A claim whose list of stages is not the pipeline's.** Raster's checks
-  state it as a fault of the layout, and their proof voids the claim. No test
-  tells that lie.
+- **A list of stages that is not the pipeline's, in one way only.** The
+  blockchain tier leaves a stage out, and Raster's proof of the layout voids
+  the claim. No test adds a stage, puts two in another order, or states a
+  count a stage decides at run time falsely.
 - **The claims contract is 138 bytes under the size a contract may be.** Three
   libraries already hold what could be moved out of it.
 - **No fault proof of a full-size stage.** The proofs made so far are of a

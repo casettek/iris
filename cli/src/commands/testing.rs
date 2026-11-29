@@ -108,6 +108,14 @@ pub(crate) enum ClaimFaultArg {
     /// An input the claim may name, in a place the pipeline does not give it:
     /// the value an earlier stage of the same program is given.
     Arrangement,
+    /// The stage left out of the list of stages.
+    Stages,
+    /// The stage's input list cut short, which nobody can read.
+    Unreadable,
+    /// A part of the output claimed as the whole: the claim's record read
+    /// from this stage, an earlier stage of the check its last stage reads,
+    /// with that record stated valid and the last stage run on it.
+    ReadCheck,
     /// The check's record stated valid where the check does not find it so,
     /// with the result stage run on that record. Of a claim whose claimed
     /// output is not the model's (`iwebs test claim --ids`).
@@ -130,9 +138,11 @@ pub(crate) struct CorruptClaimArgs {
     claimer: Option<String>,
 
     /// What the lying claim says falsely of the checkpoint. An output or a
-    /// verdict is a lie a replay shows. A program, an input or an
-    /// arrangement is a lie about the wiring, which Raster's checks find and
-    /// their proof shows (`iwebs challenge build --prove-wiring`).
+    /// verdict is a lie a replay shows. A program, an input, an arrangement
+    /// or a stage left out is a lie about the wiring, which Raster's checks
+    /// find and their proof shows (`iwebs challenge build --prove-wiring`).
+    /// An input list nobody can read and a record read from another check
+    /// break a contract's own rules, which `iwebs claim audit` finds.
     #[arg(long, value_enum, default_value = "output")]
     fault: ClaimFaultArg,
 
@@ -203,6 +213,9 @@ pub(crate) fn run(command: TestCommand) -> Result<ExitCode> {
                     ClaimFaultArg::Program => lies::CorruptFault::Program,
                     ClaimFaultArg::Input => lies::CorruptFault::Input(args.input),
                     ClaimFaultArg::Arrangement => lies::CorruptFault::Arrangement(args.input),
+                    ClaimFaultArg::Stages => lies::CorruptFault::Stages,
+                    ClaimFaultArg::Unreadable => lies::CorruptFault::Unreadable,
+                    ClaimFaultArg::ReadCheck => lies::CorruptFault::ReadCheck,
                     ClaimFaultArg::Verdict => lies::CorruptFault::Verdict,
                 },
                 claimer: args.claimer,

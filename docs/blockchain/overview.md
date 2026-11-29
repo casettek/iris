@@ -448,6 +448,20 @@ honest party runs.
   was given the right one. Every such value is one a challenger holds, and an
   audit finds nothing in it. Raster's checks find it, and their proof voids
   the claim.
+- `--fault stages` leaves the stage out, so the claim has one stage fewer than
+  the pipeline. Raster's checks state it as a fault of the layout, which is of
+  no one stage, and their proof voids the claim.
+- `--fault unreadable` and `--fault read-check` write the two lies a contract
+  judges itself, which an audit finds and `voidClaim` is shown with no proof.
+  The first commits the stage to its input list cut short, which is no list:
+  `challenge build` ends at it with no proof to make. The second claims a part
+  of the output as the whole: give it an earlier stage of the check the last
+  stage reads. The claim states the output text as far as that stage had it
+  and reads its record from there, where the last stage loaded the last
+  check's output. Such a stage's own record is never valid, and a contract
+  takes no claim whose record is not, so the record is stated valid and that
+  stage's output is false as well. A claim cannot break this rule and nothing
+  else.
 - `--fault verdict --stage <the last check>` writes the lie of a claimer
   whose claimed output is not the model's. Give it a claim built with such
   ids (`claim build --output-ids`), whose own record is not valid. The

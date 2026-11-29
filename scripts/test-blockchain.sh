@@ -6,10 +6,15 @@
 #
 #   - a claim wired otherwise than the pipeline (a checkpoint that names an
 #     unapproved program, an input that is not an earlier stage's output, the
-#     import's or a posted value, or a value in another place than the
-#     pipeline gives it): the contract takes the claim, Raster's checks find
-#     the checkpoint with no stage run, and the contract voids the claim on
-#     their proof;
+#     import's or a posted value, a value in another place than the pipeline
+#     gives it, or a stage left out): the contract takes the claim, Raster's
+#     checks find the fault with no stage run, and the contract voids the
+#     claim on their proof;
+#   - a claim that breaks one of the two rules a contract judges itself (an
+#     input list nobody can read, a record read from another check than the
+#     one the last stage loaded): the contract takes the claim, an audit finds
+#     the fault, and the contract voids the claim when it is shown, with no
+#     proof and no replay;
 #   - another output than a stage's, and a verdict stated valid that the
 #     check did not reach: the contract takes the claim and refuses every
 #     on-the-spot question, and a challenger's replay of the stage on the
@@ -177,10 +182,14 @@ other_ids() {
     seq -s, 11 $((10 + ${tokens:-1}))
 }
 
-# The last check stage of a claim: the stage its verdict is stated by.
-last_check() {
+# The check stages of a claim, in order. The last is the stage its verdict is
+# stated by.
+checks() {
     grep -o '"stage": *"[A-Za-z0-9_.-]*check_c[0-9]*"' "$(dirname "$1")/checkpoint_list.json" |
-        tail -1 | sed 's/.*"\([^"]*\)"$/\1/'
+        sed 's/.*"\([^"]*\)"$/\1/'
+}
+last_check() {
+    checks "$1" | tail -1
 }
 
 # submitted <claim_submission.json> <specification>: posted, and taken by the
@@ -240,7 +249,7 @@ wired_lie() (
         exit 1
     }
     grep '^wiring' build.log
-    expect build.log "wiring fault at checkpoint"
+    expect build.log "wiring fault"
     expect build.log "no stage is run"
     local proof
     proof=$(sed -n 's/^wiring proof: \(.*\) ([0-9.]*s)$/\1/p' build.log | tail -1)
@@ -251,6 +260,51 @@ wired_lie() (
     }
     audited "$out/$name" "$specification" Wiring "$proof"
 )
+
+# ruled_lie <name> <source claim> <specification> <fault> <corrupt arguments>:
+# a claim that breaks one of the two rules a contract judges itself. The
+# contract takes it. An audit finds the fault, and the contract voids the
+# claim when it is shown, with no proof and no replay.
+ruled_lie() (
+    set -euo pipefail
+    local name=$1 claim specification=$3 fault=$4
+    claim=$(cat "$out/$2.submission")
+    shift 4
+    "$iwebs" test corrupt-claim --submission "$claim" --claimer "$(address "$name")" --output "$out/$name-lie" "$@"
+    submitted "$out/$name-lie/claim_submission.json" "$specification"
+    "$iwebs" claim fetch --submission "$out/$name-lie/claim_submission.json" --specification "$specification" --out "$out/$name"
+    audited "$out/$name" "$specification" "$fault"
+)
+
+# unreadable_lie <name> <source claim> <specification> <corrupt arguments>: a
+# claim with an input list nobody can read. Beside what `ruled_lie` holds, a
+# challenger's build ends at that list with no stage run and no proof to make.
+unreadable_lie() (
+    set -euo pipefail
+    local name=$1 source=$2 specification=$3
+    shift 3
+    ruled_lie "$name" "$source" "$specification" UnreadableInputs "$@" --fault unreadable
+    mkdir -p "$out/$name-challenge"
+    cd "$out/$name-challenge"
+    "$iwebs" challenge build --specification "$specification" \
+        --submission "$out/$name/claim_submission.json" --prove-wiring > build.log 2>&1 || {
+        tail -5 build.log >&2
+        exit 1
+    }
+    grep '^wiring' build.log
+    expect build.log "cannot be read"
+    expect build.log "no stage is run"
+    absent build.log "wiring proof:"
+)
+
+# read_check_lie <name> <source claim> <specification>: a part of the output
+# claimed as the whole. The claim's record is read from the first stage of
+# its check, forged valid, where its last stage loaded the last one's output.
+read_check_lie() {
+    local check
+    check=$(checks "$(cat "$out/$2.submission")" | head -1)
+    ruled_lie "$1" "$2" "$3" NotTheReadCheck --stage "$check" --fault read-check
+}
 
 # replayed_lie <name> <source claim> <specification> <stage> <must replay: yes|no>
 #              <hold the challenge to IWEBS: yes|no> <corrupt arguments>
@@ -338,6 +392,17 @@ step blockchain-wired-posted "input not a posted value: voided by Raster's proof
 # same checks in the parity gate, and are not proven again here.
 step blockchain-wired-layer "another layer's weights: voided by Raster's proof" \
     wired_lie wired-layer honest "$small_specification" --stage range_p1_l2 --fault arrangement --input layer
+# A list of stages that is not the pipeline's: a fault of the layout, which
+# is of no one stage.
+step blockchain-wired-stages "a stage left out: voided by Raster's proof" \
+    wired_lie wired-stages honest "$small_specification" --stage range_p1_l2 --fault stages
+
+# The two rules a contract judges itself: Raster's proofs begin from reading a
+# stage's input list, and the last stage is too short to replay.
+step blockchain-unreadable "input list nobody can read: voided by the contract's rule" \
+    unreadable_lie unreadable honest "$small_specification" --stage $stage
+step blockchain-read-check "part of the output read from an earlier check: voided by the contract's rule" \
+    read_check_lie read-check honest "$small_specification"
 
 # A lie about what a stage's program gives: wired as the pipeline is, and
 # settled by a replay of the stage.

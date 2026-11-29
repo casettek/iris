@@ -3,8 +3,10 @@
 //!
 //! [`corrupt_claim`] takes an honest claim and makes one checkpoint of it
 //! false, in one of the ways a claim can be: another output, an unapproved
-//! program, an input from nowhere, a held value in the wrong place, or a
-//! verdict the check did not reach. The claim it writes is ready to post.
+//! program, an input from nowhere, a held value in the wrong place, a stage
+//! left out, an input list nobody can read, a record read from another check,
+//! or a verdict the check did not reach. The claim it writes is ready to
+//! post.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -51,6 +53,28 @@ pub enum CorruptFault {
     /// their proof voids the claim. The named input, or the first that an
     /// earlier stage of the program is given another value for.
     Arrangement(Option<String>),
+    /// The list of stages: the checkpoint is left out, so the claim has one
+    /// stage fewer than the pipeline. Raster's checks state it as a fault of
+    /// the layout, and their proof voids the claim.
+    Stages,
+    /// The input list: the checkpoint commits to its stage's list cut short,
+    /// which is no list. Raster's proofs begin from reading a stage's list, so
+    /// none can be made of this stage, and a contract voids the claim by its
+    /// own rule.
+    Unreadable,
+    /// The check a record is read from: a part of the output claimed as the
+    /// whole. The claim's records name this checkpoint, an earlier stage of
+    /// the check its last stage reads, and the claim states the output text
+    /// as far as that stage had it. Such a stage's own record is never valid,
+    /// and a contract takes no claim whose record is not, so the record in
+    /// this checkpoint's output is stated valid, as in [`Self::Verdict`]. The
+    /// last stage's output is that of a run on this output, and its input
+    /// list still names the last check's, as the pipeline wires it. The last
+    /// stage is too short to replay, so a contract holds the position by its
+    /// own rule. The claim is wrong in two more ways that follow from the
+    /// forged record: this checkpoint's output is false, and the next check
+    /// stage did not load it.
+    ReadCheck,
     /// The verdict: the check's record states that every claimed token is
     /// the greedy selection and that the record is valid, where the check
     /// run on the claim's own inputs does not, and the last stage is run on
@@ -119,9 +143,9 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
     // honest ones at those checkpoints.
     let mut forged_outputs: Vec<(usize, procedure_pipeline::artifact_io::EncodedArtifact)> =
         Vec::new();
-    let read_list = |checkpoint: &procedure_definition::Checkpoint,
-                     position: usize|
-     -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    let list_bytes = |checkpoint: &procedure_definition::Checkpoint,
+                      position: usize|
+     -> Result<Vec<u8>> {
         let path = dir
             .join(stage_dir_name(&checkpoint.stage)?)
             .join(INPUT_MANIFEST_JSON);
@@ -131,8 +155,27 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
             "{} is not the input list checkpoint {position} commits to",
             path.display()
         );
-        serde_json::from_slice(&list).with_context(|| format!("failed to parse {}", path.display()))
+        Ok(list)
     };
+    let read_list = |checkpoint: &procedure_definition::Checkpoint,
+                     position: usize|
+     -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+        serde_json::from_slice(&list_bytes(checkpoint, position)?).with_context(|| {
+            format!(
+                "failed to parse the input list of checkpoint {position} (`{}`)",
+                checkpoint.stage
+            )
+        })
+    };
+    // The outputs of the last checkpoint and of a check, stated as a
+    // checkpoint's own.
+    let stated = |checkpoint: &mut procedure_definition::Checkpoint,
+                  output: &procedure_pipeline::artifact_io::EncodedArtifact| {
+        checkpoint.output_commitment = output.structural_commitment.clone();
+        checkpoint.output_sha256 = hex::encode(Sha256::digest(&output.data));
+    };
+    // The position of a checkpoint the lie leaves out.
+    let mut left_out = None;
     match &options.fault {
         CorruptFault::Output => {
             list.checkpoints[index].output_sha256 =
@@ -227,6 +270,74 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
             lying_manifests.push((stage.clone(), lying));
             lied_input = Some(input);
         }
+        CorruptFault::Stages => {
+            let last = list.checkpoints.len() - 1;
+            ensure!(
+                index != last
+                    && list.checkpoints[last]
+                        .input_sources
+                        .values()
+                        .all(|producer| *producer as usize != index),
+                "checkpoint {index} (`{stage}`) is one the claim's records are read from: leave \
+                 out another"
+            );
+            list.checkpoints.remove(index);
+            // The pointers follow the stages they name.
+            for checkpoint in &mut list.checkpoints {
+                checkpoint
+                    .input_sources
+                    .retain(|_, producer| *producer as usize != index);
+                for producer in checkpoint.input_sources.values_mut() {
+                    if *producer as usize > index {
+                        *producer -= 1;
+                    }
+                }
+            }
+            left_out = Some(index);
+        }
+        CorruptFault::Unreadable => {
+            let mut lying = list_bytes(&list.checkpoints[index], index)?;
+            lying.truncate(lying.len() / 2);
+            ensure!(
+                serde_json::from_slice::<serde_json::Value>(&lying).is_err(),
+                "half the input list of checkpoint {index} (`{stage}`) still reads as one"
+            );
+            list.checkpoints[index].input_commitment = hex::encode(Sha256::digest(&lying));
+            lying_manifests.push((stage.clone(), lying));
+        }
+        CorruptFault::ReadCheck => {
+            let last = list.checkpoints.len() - 1;
+            let program = &list.checkpoints[index].program_commitment;
+            let input = list.checkpoints[last]
+                .input_sources
+                .iter()
+                .find(|(_, read)| {
+                    let read = **read as usize;
+                    read != index && &list.checkpoints[read].program_commitment == program
+                })
+                .map(|(input, _)| input.clone())
+                .with_context(|| {
+                    format!(
+                        "checkpoint {index} (`{stage}`) is no other stage of a check the claim's \
+                         last stage reads: pick an earlier stage of that check"
+                    )
+                })?;
+            let result_stage = list.checkpoints[last].stage.clone();
+            let run = check_and_result(
+                &dir.join(stage_dir_name(&stage)?),
+                &dir.join(stage_dir_name(&result_stage)?),
+            )?;
+            stated(&mut list.checkpoints[index], &run.check);
+            stated(&mut list.checkpoints[last], &run.result);
+            // The last stage's input list stays: it names the check the
+            // pipeline gives it. Only the records' pointer moves.
+            list.checkpoints[last]
+                .input_sources
+                .insert(input.clone(), index as u32);
+            forged_outputs.push((index, run.check));
+            forged_outputs.push((last, run.result));
+            lied_input = Some(input);
+        }
         CorruptFault::Verdict => {
             let last = list.checkpoints.len() - 1;
             let reads: Vec<String> = list.checkpoints[last]
@@ -249,7 +360,7 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
                  and only the last stage is run again here"
             );
             let result_stage = list.checkpoints[last].stage.clone();
-            let forged = forge_valid_verdict(
+            let forged = check_and_result(
                 &dir.join(stage_dir_name(&stage)?),
                 &dir.join(stage_dir_name(&result_stage)?),
             )?;
@@ -262,12 +373,6 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
                     forged.check.structural_commitment.clone();
             }
             let lying = serde_json::to_vec_pretty(&entries)?;
-            let stated =
-                |checkpoint: &mut procedure_definition::Checkpoint,
-                 output: &procedure_pipeline::artifact_io::EncodedArtifact| {
-                    checkpoint.output_commitment = output.structural_commitment.clone();
-                    checkpoint.output_sha256 = hex::encode(Sha256::digest(&output.data));
-                };
             stated(&mut list.checkpoints[index], &forged.check);
             stated(&mut list.checkpoints[last], &forged.result);
             list.checkpoints[last].input_commitment = hex::encode(Sha256::digest(&lying));
@@ -293,6 +398,10 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
         claim.raster.result_payload = last.output_sha256.clone();
         claim.raster.result_structural = last.output_commitment.clone();
     }
+    // With a stage left out, every later stage is one place earlier.
+    if left_out.is_some_and(|left_out| claim.raster.result_stage as usize > left_out) {
+        claim.raster.result_stage -= 1;
+    }
     claim.availability.clear();
 
     fresh_dir(&options.out_dir)?;
@@ -314,18 +423,34 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
                 .map(|(_, manifest)| manifest)
                 .collect(),
         )?;
-    // A forged output is given to the proof in place of the honest one, and
-    // the submission states what it holds.
+    for given in &mut posting.outputs {
+        if left_out.is_some_and(|left_out| given.checkpoint as usize > left_out) {
+            given.checkpoint -= 1;
+        }
+    }
+    // An output the lie is told with is given to the proof, in place of the
+    // honest one at its position when there is one, and the submission states
+    // what it holds.
     for (position, output) in &forged_outputs {
-        let given = posting
+        let payload = hex::encode(&output.data);
+        let index = hex::encode(&output.index);
+        match posting
             .outputs
             .iter_mut()
             .find(|given| given.checkpoint as usize == *position)
-            .with_context(|| {
-                format!("the claim's records are not read from checkpoint {position}")
-            })?;
-        given.payload = hex::encode(&output.data);
-        given.index = hex::encode(&output.index);
+        {
+            Some(given) => {
+                given.payload = payload;
+                given.index = index;
+            }
+            None => posting
+                .outputs
+                .push(blockchain_rules::availability::WitnessedOutput {
+                    checkpoint: *position as u32,
+                    payload,
+                    index,
+                }),
+        }
     }
     if let Some((_, result)) = forged_outputs.last() {
         let stated = blockchain_host::posting::stated_results(&result.data, &result.index)
@@ -341,6 +466,26 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
             inference.result = stated.result;
         }
         claim.consensus = stated.consensus;
+    }
+    // An earlier stage of a check has the output as far as it went, and its
+    // record is of that much. A claim states the text its record is of.
+    if options.fault == CorruptFault::ReadCheck {
+        for inference in &mut claim.inferences {
+            let text = inference.output_text.as_bytes();
+            let cut = (0..=text.len())
+                .find(|cut| {
+                    hex::encode(Sha256::digest(&text[..*cut]))
+                        == inference.record.output_text_sha256
+                })
+                .with_context(|| {
+                    format!(
+                        "the record in checkpoint {index} (`{stage}`) is of no part of the \
+                         claim's output text"
+                    )
+                })?;
+            inference.output_text = String::from_utf8(text[..cut].to_vec())
+                .context("the part of the output text the record is of is not text")?;
+        }
     }
     // The proof of a claim's checkpoints reads its records out of the last
     // stage's output and the checks', each held to its checkpoint's hash. A
@@ -375,6 +520,9 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
                 CorruptFault::Program => "program",
                 CorruptFault::Input(_) => "input",
                 CorruptFault::Arrangement(_) => "arrangement",
+                CorruptFault::Stages => "stages",
+                CorruptFault::Unreadable => "unreadable",
+                CorruptFault::ReadCheck => "read-check",
                 CorruptFault::Verdict => "verdict",
             },
             "input": lied_input,
@@ -393,25 +541,26 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
     })
 }
 
-/// The outputs of a claimer who states a valid verdict its check did not
+/// The outputs of a claimer who states a valid verdict a check did not
 /// reach: the check's own output with nothing claimed differing and the
 /// record valid, and the last stage's output on that.
-struct ForgedVerdict {
+struct CheckAndResult {
     check: procedure_pipeline::artifact_io::EncodedArtifact,
     result: procedure_pipeline::artifact_io::EncodedArtifact,
 }
 
 /// Run the check in `check_dir` on its own inputs and state its verdict as
-/// valid, then run the result stage in `result_dir` on that record. Both
-/// directories are the claimer's own, with the files each stage was given.
-fn forge_valid_verdict(check_dir: &Path, result_dir: &Path) -> Result<ForgedVerdict> {
+/// valid, then run the result stage in `result_dir` on that record, whichever
+/// check its input list names. Both directories are the claimer's own, with
+/// the files each stage was given.
+fn check_and_result(check_dir: &Path, result_dir: &Path) -> Result<CheckAndResult> {
     use procedure_pipeline::artifact_io::encode_output;
     use procedure_pipeline::segments::{claim_result, result, sequence_check, StageKind};
 
     ensure!(
         StageKind::from_stage_dir(result_dir)? == StageKind::Result(result::Stage::ClaimResult),
-        "{} is not the result stage of a procedure kind of one inference: a forged verdict is built \
-         for that procedure kind only",
+        "{} is not the result stage of a procedure kind of one inference: a forged verdict is \
+         built for that procedure kind only",
         result_dir.display()
     );
     let files = |dir: &Path| (dir.join("input.json"), dir.join(INPUT_MANIFEST_JSON));
@@ -423,7 +572,7 @@ fn forge_valid_verdict(check_dir: &Path, result_dir: &Path) -> Result<ForgedVerd
     ensure!(
         !edge.claim.valid,
         "the check in {} states a valid record as it is, so there is no verdict to forge: \
-         corrupt a claim whose claimed output is not the model's",
+         corrupt a claim whose claimed output is not the model's, or an earlier stage of a check",
         check_dir.display()
     );
     edge.claim_mismatches = 0;
@@ -437,5 +586,5 @@ fn forge_valid_verdict(check_dir: &Path, result_dir: &Path) -> Result<ForgedVerd
     inputs.check = postcard::from_bytes(&postcard::to_allocvec(&edge)?)
         .context("the check's output is not the result stage's input")?;
     let result = encode_output(&claim_result::run_native(&inputs)?)?;
-    Ok(ForgedVerdict { check, result })
+    Ok(CheckAndResult { check, result })
 }

@@ -158,10 +158,14 @@ there is no challenge to post and nothing for the claimer to answer.
 contract is given and what it reads from the journal.
 
 To have such a claim, make the lie with `iwebs test corrupt-claim --submission ...
---fault program`, `--fault input` or `--fault arrangement [--input <name>]`,
-then post and submit it as above. The last gives a stage a value every
-challenger holds in a place the pipeline does not give it, such as another
-layer's weights.
+--fault program`, `--fault input`, `--fault arrangement [--input <name>]` or
+`--fault stages`, then post and submit it as above. The third gives a stage a
+value every challenger holds in a place the pipeline does not give it, such
+as another layer's weights. The last leaves the stage out.
+
+`--fault unreadable` and `--fault read-check --stage <an earlier stage of the
+last check>` make the two lies a contract judges itself: `iwebs claim audit`
+finds each, and `voidClaim` is shown it with no proof.
 
 Two more lies are ones a replay shows, and neither Raster's checks nor an
 audit finds anything in them. `--fault output` (the default) states another
