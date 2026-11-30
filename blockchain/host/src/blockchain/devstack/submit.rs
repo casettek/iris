@@ -159,6 +159,38 @@ pub fn fault_proof(
     send(node, &call, outcome)
 }
 
+/// Dismiss a challenge with no fault proof of its trace: by a linking proof
+/// when `receipt` is one, and otherwise by showing the claim's own
+/// checkpoint. `expected_rejection` is what IWEBS expects the contract to
+/// say of it.
+pub fn dismissal(
+    node: &Node,
+    specification: Option<&Path>,
+    claim_submission: &Path,
+    challenge: &Path,
+    receipt: Option<&Path>,
+) -> Result<Value> {
+    let call = match receipt {
+        Some(receipt) => {
+            let specification =
+                specification.context("a linking proof's call needs --specification")?;
+            crate::blockchain::evm::linking_dismissal_call(
+                challenge,
+                claim_submission,
+                &crate::claim_check::spec_procedure(specification, None)?,
+                receipt,
+            )?
+        }
+        None => crate::blockchain::evm::showing_dismissal_call(challenge, claim_submission)?,
+    };
+    let outcome = json!({
+        "challenge": call["challenge"],
+        "way": call["way"],
+        "expected_rejection": call["rejection"],
+    });
+    send(node, &call, outcome)
+}
+
 /// Send one of the calls `iwebs claim audit --calls` wrote: point the
 /// contract at a fault.
 pub fn fault(node: &Node, calls: &Path, index: usize) -> Result<Value> {

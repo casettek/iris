@@ -12,8 +12,8 @@ mod replay_profile;
 mod source;
 
 use blockchain_host::{
-    audit, blockchain, challenge, challenge_profile, claim, claim_check, fault, measure, posted,
-    posting,
+    answer, audit, blockchain, challenge, challenge_profile, claim, claim_check, fault, measure,
+    posted, posting,
 };
 use inference_import::convert;
 use procedure_native::{absolute, infer};

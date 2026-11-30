@@ -141,11 +141,16 @@ pub fn stage_challenge(
 /// Written beside a challenge's `challenge_bundle.json`.
 pub const CHALLENGE_SUBMISSION_JSON: &str = "challenge_submission.json";
 
-pub const CHALLENGE_SUBMISSION_VERSION: u32 = 2;
+pub const CHALLENGE_SUBMISSION_VERSION: u32 = 3;
 
 /// What a challenger submits: the claim and the stage it disputes, the
-/// Raster stage challenge about that stage's checkpoint, and where the body
-/// of its trace commitment is posted, so a defender can read it.
+/// Raster stage challenge about its own checkpoint of that stage, the input
+/// list that checkpoint commits to, and where the body of its trace
+/// commitment is posted, so a defender can read it.
+///
+/// A challenger does not see the claim's checkpoint of a stage whose hash is
+/// not its own. It gives the one its own run made, and a defender refutes
+/// it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChallengeSubmission {
     pub version: u32,
@@ -156,10 +161,14 @@ pub struct ChallengeSubmission {
     pub checkpoints_root: String,
     /// The position of the disputed checkpoint in that list.
     pub stage: u32,
-    /// The one-stage pipeline commitment built from the claimer's checkpoint,
-    /// the header of the challenger's own trace commitment of the stage, and
-    /// the output its run ends in ([`stage_challenge`]).
+    /// The one-stage pipeline commitment built from the challenger's own
+    /// checkpoint of the stage, the header of its trace commitment of the
+    /// stage, and the output its run ends in ([`stage_challenge`]).
     pub challenge: StageChallenge,
+    /// The input list the challenger's checkpoint commits to, as the bytes
+    /// of its `input_manifest.json`. A defender reads it to prove the
+    /// checkpoint linked wrongly.
+    pub input_manifest: String,
     /// The posted trace body, with its availability proof.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub availability: Vec<PostedBlob>,
@@ -170,6 +179,24 @@ impl ChallengeSubmission {
     /// posted body must be the body of.
     pub fn trace_header_digest(&self) -> String {
         hex::encode(self.challenge.trace_commitment_header.digest())
+    }
+
+    /// The challenger's checkpoint of the disputed stage: what its one-stage
+    /// commitment holds. `None` when that does not decode to one stage.
+    pub fn checkpoint(&self) -> Option<Checkpoint> {
+        let pipeline: PipelineCommitment =
+            postcard::from_bytes(&self.challenge.pipeline_commitment_bytes).ok()?;
+        let [stage] = pipeline.stages.as_slice() else {
+            return None;
+        };
+        Some(Checkpoint {
+            stage: stage.name.clone(),
+            program_commitment: hex::encode(&stage.program_commitment),
+            input_commitment: hex::encode(&stage.input_manifest_commitment),
+            input_sources: BTreeMap::new(),
+            output_commitment: hex::encode(&stage.output_structural_commitment),
+            output_sha256: hex::encode(&stage.output_payload_commitment),
+        })
     }
 }
 

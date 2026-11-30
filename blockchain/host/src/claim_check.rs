@@ -378,27 +378,33 @@ fn check_claim_dir(
         list.checkpoints.len()
     );
 
-    // A challenger would point the contract at the first stage that names a
-    // program outside the set. Every other stage is opened too, so a list
-    // that is not the one the hashes name is found here and not at a challenge.
+    // The first stage that names a program outside the set. Every stage's
+    // checkpoint is held to its hash too, so a list that is not the one the
+    // hashes name is found here and not at a challenge.
     let unapproved = first_unapproved_stage(pins, &list);
     let mut rejection = None;
     for (stage, checkpoint) in list.checkpoints.iter().enumerate() {
-        let admission = hashes
-            .admit_stage_challenge(pins, stage as u32, checkpoint)
-            .map_err(refusal)?;
-        if let StageAdmission::UnapprovedProgram { program_commitment } = admission {
-            if unapproved == Some(stage as u32) {
-                rejection = Some(if program_commitment.is_empty() {
-                    format!("stage {stage} ({}) names no program", checkpoint.stage)
-                } else {
-                    format!(
-                        "stage {stage} ({}) names program {program_commitment}, which is not \
-                         in the approved set",
-                        checkpoint.stage
-                    )
-                });
-            }
+        let listed = hashes.listed_hash(stage as u32).map_err(refusal)?;
+        let presented =
+            procedure_definition::checkpoint::checkpoint_hash(checkpoint).unwrap_or_default();
+        if listed != presented {
+            return Err(refusal(ChallengeRefusal::NotTheCheckpoint {
+                stage: stage as u32,
+                listed: listed.to_string(),
+                presented,
+            }));
+        }
+        if unapproved == Some(stage as u32) {
+            let program_commitment = &checkpoint.program_commitment;
+            rejection = Some(if program_commitment.is_empty() {
+                format!("stage {stage} ({}) names no program", checkpoint.stage)
+            } else {
+                format!(
+                    "stage {stage} ({}) names program {program_commitment}, which is not \
+                     in the approved set",
+                    checkpoint.stage
+                )
+            });
         }
     }
     lines.push(CheckLine {
@@ -528,14 +534,20 @@ pub fn check_challenge_submission(options: ChallengeCheckOptions) -> Result<Clai
 pub fn post_challenge(options: ChallengePostOptions) -> Result<ChallengePosted> {
     let procedure = spec_procedure(&options.specification_path, options.pins_path.as_deref())?;
     let claim: ClaimSubmission = read_json(&options.submission_path)?;
-    let list = claim_list(&options.submission_path)?;
     let bundle = blockchain_rules::read_challenge_bundle(&options.challenge_bundle_path)?;
-    let replay: blockchain_rules::ChallengeTrace = read_json(&bundle.challenge_trace_path)?;
-    let stage = list
-        .checkpoints
-        .iter()
-        .position(|checkpoint| checkpoint.stage == bundle.stage)
-        .with_context(|| format!("the claim has no stage `{}`", bundle.stage))?;
+    // The challenge is of the checkpoint the challenger's own run made of
+    // the stage, with the input list its replay ran on.
+    let divergence: procedure_definition::Divergence = read_json(&bundle.divergence_path)?;
+    let own = divergence.recomputed.as_ref().with_context(|| {
+        format!(
+            "{} holds no checkpoint of this run for `{}`",
+            bundle.divergence_path.display(),
+            bundle.stage
+        )
+    })?;
+    let replay: blockchain_rules::ReplayPackage = read_json(&bundle.replay_package_path)?;
+    let input_manifest = fs::read(&replay.input_manifest_path)
+        .with_context(|| format!("failed to read {}", replay.input_manifest_path.display()))?;
     let layer = crate::posting::open_layer(options.da_dir.as_deref())?;
     let layer = layer.as_ref();
     let challenger = options
@@ -548,13 +560,13 @@ pub fn post_challenge(options: ChallengePostOptions) -> Result<ChallengePosted> 
     );
     let submission = challenge_submission(
         &claim.checkpoints_root,
-        stage as u32,
-        &list.checkpoints[stage],
+        u32::try_from(divergence.checkpoint_index).context("the stage's position")?,
+        own,
+        &input_manifest,
         options
             .commitment_path
             .as_deref()
             .unwrap_or(&bundle.raster_commit_path),
-        &replay.raster_output_sha256,
         &challenger,
         layer,
     )?;
@@ -581,25 +593,27 @@ pub fn post_challenge(options: ChallengePostOptions) -> Result<ChallengePosted> 
     })
 }
 
-/// A challenge, attributed to `challenger`, of the checkpoint at `stage` of
-/// the claim whose list has the root `checkpoints_root`: the Raster stage
-/// challenge built from that checkpoint and the challenger's own run of the
-/// stage (its trace commitment at `commit_path`, the output it ends in), with
-/// the trace body posted.
+/// A challenge, attributed to `challenger`, of stage `stage` of the claim
+/// whose list has the root `checkpoints_root`: the Raster stage challenge
+/// built from the challenger's own checkpoint of the stage and its run of it
+/// (its trace commitment at `commit_path`), with the input list that
+/// checkpoint commits to and the trace body posted.
 pub fn challenge_submission(
     checkpoints_root: &str,
     stage: u32,
-    checkpoint: &Checkpoint,
+    own: &Checkpoint,
+    input_manifest: &[u8],
     commit_path: &Path,
-    output_sha256: &str,
     challenger: &str,
     layer: &dyn crate::posting::PostingLayer,
 ) -> Result<blockchain_rules::checks::ChallengeSubmission> {
     let commitment = raster_prover::commitment_file::CommitmentFile::read_memory(commit_path)
         .with_context(|| format!("{} is not a Raster trace commitment", commit_path.display()))?;
     let challenge =
-        blockchain_rules::checks::stage_challenge(checkpoint, commitment.header(), output_sha256)
-            .context("the claim's checkpoint is not one a dispute can be built from")?;
+        blockchain_rules::checks::stage_challenge(own, commitment.header(), &own.output_sha256)
+            .context("the checkpoint is not one a dispute can be built from")?;
+    let input_manifest = String::from_utf8(input_manifest.to_vec())
+        .context("the checkpoint's input list is not text")?;
     // The body a defender reads: the commitment in the encoding Raster's
     // admission decodes.
     let body = postcard::to_allocvec(&commitment.into_memory())
@@ -610,15 +624,17 @@ pub fn challenge_submission(
         checkpoints_root: checkpoints_root.to_string(),
         stage,
         challenge,
+        input_manifest,
         availability: crate::posting::post_trace_body(layer, challenger, body)
             .context("posting the trace body")?,
     })
 }
 
-/// The checks a contract makes when a challenge arrives, before any replay:
-/// it is about a checkpoint the claim lists, at a stage that names an
-/// approved program, it is admitted on its own bytes, and its trace body is posted for the
-/// whole time a defender has to answer.
+/// The checks a contract makes when a challenge arrives: it gives a
+/// checkpoint of its own for a stage of the claim, which is not the one the
+/// claim lists there, names an approved program and commits to an input list
+/// a proof can be made of, it is admitted on its own bytes, and its trace
+/// body is posted for the whole time a defender has to answer.
 pub fn check_challenge(
     procedure: &Procedure,
     claim_submission_path: &Path,
@@ -628,7 +644,6 @@ pub fn check_challenge(
 ) -> Result<ClaimCheckReport> {
     let claim: ClaimSubmission = read_json(claim_submission_path)?;
     let dir = claim_dir(claim_submission_path)?;
-    let list = claim_list(claim_submission_path)?;
     let list_path = dir.join(CHECKPOINTS_TXT);
     let hashes_bytes =
         fs::read(&list_path).with_context(|| format!("failed to read {}", list_path.display()))?;
@@ -646,34 +661,33 @@ pub fn check_challenge(
             )
         }),
     });
-    let checkpoint = list.checkpoints.get(submission.stage as usize);
-    let admission = match (&hashes, checkpoint) {
-        (Some(hashes), Some(checkpoint)) => {
-            Some(hashes.admit_stage_challenge(&procedure.programs, submission.stage, checkpoint))
-        }
+    let own = submission.checkpoint();
+    lines.push(CheckLine {
+        check: "challenge: states a checkpoint of its own for the stage",
+        rejection: own.is_none().then(|| {
+            String::from("the challenge's pipeline commitment is not one stage's checkpoint")
+        }),
+    });
+    let admission = match (&hashes, &own) {
+        (Some(hashes), Some(own)) => Some(hashes.admit_challenge(
+            &procedure.programs,
+            submission.stage,
+            own,
+            submission.input_manifest.as_bytes(),
+        )),
         _ => None,
     };
     lines.push(CheckLine {
-        check: "challenge admission: the stage names an approved program, so a replay settles it",
+        check: "challenge admission: another checkpoint than the claim's, of an approved \
+                program, with an input list a proof can be made of",
         rejection: match admission {
             Some(Ok(StageAdmission::Disputed { .. })) => None,
             Some(Ok(StageAdmission::UnapprovedProgram { program_commitment })) => Some(format!(
-                "the stage names program {program_commitment}, which is not approved: the claim \
-                 is void with no replay"
+                "the checkpoint names program {program_commitment}, which is not approved"
             )),
             Some(Err(refusal)) => Some(refusal.to_string()),
-            None => Some(format!(
-                "the claim has no checkpoint {} to dispute",
-                submission.stage
-            )),
+            None => Some(String::from("there is no checkpoint to admit")),
         },
-    });
-    lines.push(CheckLine {
-        check: "challenge: about the claim's checkpoint at that stage",
-        rejection: (!checkpoint.is_some_and(|checkpoint| {
-            blockchain_rules::checks::challenge_is_about(checkpoint, &submission.challenge)
-        }))
-        .then(|| String::from("the challenge's pipeline commitment is not this checkpoint's")),
     });
     lines.push(CheckLine {
         check: "challenge: admitted on its own bytes",

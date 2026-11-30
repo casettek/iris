@@ -1,8 +1,8 @@
 //! Whether a stage challenge is one to post or to take.
 //!
 //! A challenge is admitted on its own bytes, before anyone answers it: it is
-//! about a stage of the commitment it names, it states another output than
-//! that stage's checkpoint holds, and its trace commitment has the shape the
+//! about a stage of the commitment it names, it states the output that
+//! stage's checkpoint holds, and its trace commitment has the shape the
 //! protocol fixes for a trace of its length. The first two are
 //! [`blockchain_rules::checks::stage_dispute::admit`]. The shape is Raster's:
 //! the window size and the packing its prover proves a window under.

@@ -42,9 +42,17 @@ pub(crate) struct ClaimPostArgs {
 #[derive(Debug, Args)]
 pub(crate) struct ClaimAuditArgs {
     /// The claim's `claim_submission.json`, in the directory `iwebs claim
-    /// fetch` wrote: with its checkpoint list, checkpoints and input lists.
+    /// fetch` wrote, with the hashes of its checkpoints.
     #[arg(long)]
     submission: PathBuf,
+
+    /// A directory that holds checkpoints of the claim, each at its position
+    /// in a `checkpoint_list.json`, with their input lists: your own run of
+    /// the pipeline, or what a defender showed. A claim posts none. Only the
+    /// ones that hash to the claim's are asked about. Default: the
+    /// submission's directory, when it holds a list.
+    #[arg(long)]
+    checkpoints: Option<PathBuf>,
 
     /// A specification of the procedure the claim names.
     #[arg(long, default_value = procedure_definition::SPECIFICATION_TOML)]
@@ -327,8 +335,7 @@ pub(crate) fn run(command: ClaimCommand) -> Result<ExitCode> {
                 out_dir: absolute(&base_dir, &args.out),
             })?;
             println!("blobs read: {} ({} bytes)", fetched.blobs, fetched.bytes);
-            println!("checkpoints: {}", fetched.checkpoints);
-            println!("input manifests: {}", fetched.input_manifests);
+            println!("checkpoint hashes: {}", fetched.checkpoints);
             println!("claim submission: {}", fetched.submission_path.display());
             println!("case: {}", fetched.case_path.display());
             Ok(ExitCode::SUCCESS)
@@ -341,8 +348,10 @@ pub(crate) fn run(command: ClaimCommand) -> Result<ExitCode> {
                 specification_path: absolute(&base_dir, &args.specification),
                 pins_path: args.pins.map(|path| absolute(&base_dir, &path)),
                 wiring_proof_path: args.wiring_proof.map(|path| absolute(&base_dir, &path)),
+                checkpoints_dir: args.checkpoints.map(|path| absolute(&base_dir, &path)),
             })?;
             println!("checkpoints: {}", audit.checkpoints);
+            println!("checkpoints known: {}", audit.known);
             println!("input lists read: {}", audit.input_lists_read);
             println!("records held to their check: {}", audit.records_held);
             println!("faults: {}", audit.faults.len());

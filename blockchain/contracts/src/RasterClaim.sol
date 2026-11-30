@@ -48,7 +48,7 @@ library RasterClaim {
         bytes32[] memory posted,
         uint32 stageCount,
         bytes32 checkpointsRoot
-    ) public view returns (bytes32 digest) {
+    ) public view returns (bytes32 digest, bytes32 start) {
         RunInput[] memory inputs = new RunInput[](raster.inputs.length);
         uint256 registered;
         for (uint256 i = 0; i < inputs.length; i++) {
@@ -70,7 +70,7 @@ library RasterClaim {
             inputs[i].root = inputRoot(values);
         }
         bool ordered;
-        (ordered, digest) =
+        (ordered, digest, start) =
             headerDigest(registry.structureOf(procedure), inputs, raster, stageCount, checkpointsRoot);
         // The names are in order, each once, so every registered input the
         // claim names was counted once.
@@ -103,17 +103,21 @@ library RasterClaim {
     ///
     /// No pipeline here has a count a stage decides, so the header's list of
     /// those is empty.
+    ///
+    /// `start` is the Keccak-256 of the header up to its last field, the
+    /// checkpoints root. The header of the same claim with one checkpoint
+    /// swapped is those bytes and another root.
     function headerDigest(
         bytes32 structureDigest,
         RunInput[] memory inputs,
         RasterHeader memory raster,
         uint32 stageCount,
         bytes32 checkpointsRoot
-    ) public pure returns (bool ordered, bytes32 digest) {
+    ) public pure returns (bool ordered, bytes32 digest, bytes32 start) {
         bytes memory encoded = abi.encodePacked(bytes1(0x01), structureDigest, varint(uint64(inputs.length)));
         for (uint256 i = 0; i < inputs.length; i++) {
             bytes memory name = bytes(inputs[i].name);
-            if (i > 0 && !_less(bytes(inputs[i - 1].name), name)) return (false, bytes32(0));
+            if (i > 0 && !_less(bytes(inputs[i - 1].name), name)) return (false, bytes32(0), bytes32(0));
             encoded = abi.encodePacked(encoded, varint(uint64(name.length)), name, varint(inputs[i].len), inputs[i].root);
         }
         encoded = abi.encodePacked(
@@ -124,10 +128,9 @@ library RasterClaim {
             raster.resultPayload,
             bytes1(0x20),
             raster.resultStructural,
-            varint(stageCount),
-            checkpointsRoot
+            varint(stageCount)
         );
-        return (true, sha256(encoded));
+        return (true, sha256(abi.encodePacked(encoded, checkpointsRoot)), keccak256(encoded));
     }
 
     /// Raster's empty leaf: `raster_core::merkle::EMPTY_LEAF`. A tree's odd
@@ -184,14 +187,28 @@ library RasterClaim {
         pure
         returns (bool)
     {
+        (bool placed, bytes32 node) = rootFrom(size, leaf, index, path);
+        return placed && node == root;
+    }
+
+    /// The root of the tree of `size` leaves that has `leaf` at `index` and
+    /// these siblings above it. `placed` is false when there is no such
+    /// place or the path is not as long as the size's depth. The same path
+    /// with another leaf gives the root of the tree with that one leaf
+    /// swapped.
+    function rootFrom(uint32 size, bytes32 leaf, uint32 index, bytes32[] memory path)
+        public
+        pure
+        returns (bool placed, bytes32 node)
+    {
         uint256 depth;
         if (size > 1) {
             for (uint256 rest = uint256(size) - 1; rest > 0; rest >>= 1) {
                 depth++;
             }
         }
-        if (index >= size || path.length != depth) return false;
-        bytes32 node = leaf;
+        if (index >= size || path.length != depth) return (false, bytes32(0));
+        node = leaf;
         uint256 position = index;
         for (uint256 level = 0; level < depth; level++) {
             node = position & 1 == 0
@@ -199,6 +216,6 @@ library RasterClaim {
                 : sha256(abi.encodePacked(uint8(level), path[level], node));
             position >>= 1;
         }
-        return node == root;
+        return (true, node);
     }
 }

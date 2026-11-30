@@ -73,23 +73,32 @@ because the file's index is several times the value's size and anyone writes
 both from the value. On a 1,209-token prompt the files are about 130 KB of
 data and 620 KB of indexes, and the values are about a tenth of the data.
 
-The claimer also posts what only it can state: **its checkpoints**, the
-checkpoint hashes, every checkpoint they name, and every input manifest a checkpoint
-commits to. A challenger finds the first checkpoint it disagrees with by hash,
-and a challenge is built from the claimer's checkpoint at that position. That
-checkpoint fixes which step the position is: its stage, program, producers and
-the hash of its input manifest. Without it, a challenger could dispute a
-position with an honest run of another step. `aux_c0_l3` and `aux_c0_l5`, for
-instance, run one program on one piped input and differ only in which
-layer's weights they load, so a challenger's honest `aux_c0_l5` would differ
-from the claimer's honest `aux_c0_l3` with nothing for the claimer to refute.
+The claimer also posts **the hashes of its checkpoints**, one for each stage,
+and none of the checkpoints or of their input lists. A challenger makes those
+itself: it runs every stage on the inputs the pipeline gives it, which makes
+every checkpoint and every input list, and compares hashes. Where a hash is
+its own, the claim's checkpoint is its own, input list included. Where one is
+not, the claim's checkpoint is the one thing it cannot make, and it does not
+need it: it challenges the stage with its own checkpoint, and whoever defends
+the claim has to refute that
+([the blockchains](../blockchain/overview.md#the-ways-to-challenge-a-claim)).
+The hashes also give the path that opens any one of them under the claim's
+root, which a challenge and every question of a checkpoint give a contract.
 
-The manifests are posted because a lying claimer's cannot be made by anyone
-else. An honest claimer's are the ones a challenger makes. But a claimer could
-state a checkpoint over a manifest it never reveals, and then that stage could
-be neither replayed, since a replay runs on the inputs the manifest names, nor
-held to the pipeline's structure, since Raster's checks read the manifest. One
-withheld manifest would put a claim beyond every dispute.
+A challenger's checkpoint names its own program and its own input list, so a
+contract cannot hold it to the claimer's step, as it could when a challenge
+opened the claimer's checkpoint. What stops a challenger from disputing a
+position with an honest run of another step is the defender's proof instead:
+Raster's check program faults a checkpoint that is not the stage the
+pipeline has at that position. `aux_c0_l3` and `aux_c0_l5`, for instance, run
+one program on one piped input and differ only in which layer's weights they
+load, and a checkpoint of one given for the other loads the wrong layer.
+
+A claimer that withholds a checkpoint or an input list gains nothing. A
+rightly linked stage's are the ones a challenger makes. A wrongly linked
+one's are challenged by its hash, and the claimer can dismiss the challenge
+only by showing its checkpoint with its input list, which is then held to
+every rule.
 
 Every blob names the **address it was posted for**: the claimer's, which the
 submission states (`claim build --claimer`, or `IWEBS_CLAIMER`), or the
@@ -106,7 +115,7 @@ own, which the original submitter is ahead of.
 | Entry | What the proof states of it |
 | --- | --- |
 | The run's inputs (`PostedRun`): the source stage's, the forms, each inference's procedure, schedule, text digest, text slices, marks and claimed ids, and a relay's recipe | The commitment a stage's input list names each one by: the root of the Raster file written from it |
-| The checkpoint hashes, with every checkpoint and every input manifest a checkpoint commits to | The root of the hashes, which is the submission's `checkpoints_root`, and that every checkpoint they name and its manifest are there |
+| The checkpoint hashes, one for each stage | Their root, which is the submission's `checkpoints_root` |
 
 A contract keeps one hash of the run inputs' commitments, in the order the
 blobs state them (`posted_inputs_digest`). A challenger that says a stage's
@@ -114,14 +123,14 @@ run input was not posted presents the commitments, and the contract holds
 them to that hash.
 
 Entries are packed in order into blobs of at most 1 MiB, a stand-in for the
-layer's own limit. A blob is `iris/blob/v4\n` followed by the postcard encoding
+layer's own limit. A blob is `iris/blob/v5\n` followed by the postcard encoding
 of the address it is posted for and its entries; a reader refuses any other
 encoding of the same blob.
 
-On the real-model check's E2B claim (a 1,209-token prompt with no source, 292
-checkpoints) the parts are about 6 KB of prompt text, a 19 KB list, 142 KB of
-checkpoints and 205 KB of input manifests, measured on 2026-11-18. An earlier
-version also posted every Raster run file with its index (754 KB).
+On the small test model's claim of 87 checkpoints that is 5,960 bytes: 245 of
+run inputs and 5,655 of hashes, 65 a checkpoint. Earlier versions also posted
+every checkpoint and every stage's input list, which made that claim 114,068
+bytes, and before that every Raster run file with its index.
 
 ### What the proof states of a claim's records
 
@@ -129,9 +138,13 @@ The proof of the blob that holds a claim's checkpoints also states the records
 those checkpoints commit to (`StatedRecords`): what the last stage's output
 states, the program that checkpoint names and the checkpoints it names as its
 inputs' producers, and, for each of those producers that is a check, the claim
-record in its output and its program. The claimer gives the proof the outputs
-themselves, and the proof holds each to the hash its checkpoint commits to
-before it reads it. They are not posted, since a challenger makes its own.
+record in its output and its program. The claimer gives the proof those few
+checkpoints and their outputs themselves. The proof holds each checkpoint to
+the hash the claim posted for its position, and each output to the hash its
+checkpoint commits to, before it reads it. They are not posted, since a
+challenger makes its own. The producers a checkpoint names are the claimer's
+word, which a checkpoint's hash does not cover: a contract holds the ones a
+record is read through to the stage's input list.
 
 A contract compares the stated records with the submission when the claim
 arrives ([the contract page](checks.md#on-submission), check 7). So no
@@ -157,9 +170,10 @@ data-availability layer (`raster/docs/proposals/settlement-layer.md`, section 3)
 the challenge itself carries only the header.
 
 `iwebs challenge post --challenge <challenge_bundle.json> --submission <claim_submission.json>`
-builds the stage challenge from the claimer's checkpoint and the challenger's
-replay, posts the body, writes `challenge_submission.json` beside the bundle,
-and prints the checks a contract makes on arrival.
+builds the stage challenge from the challenger's own checkpoint of the stage
+and its replay, posts the body, writes `challenge_submission.json` beside the
+bundle with the input list that checkpoint commits to, and prints the checks
+a contract makes on arrival.
 
 ## What a contract checks
 
@@ -171,13 +185,13 @@ On a claim, at submission:
    Blobstream has attested to, its proof holds, it was posted for the address
    the claim names as its claimer, and its block's time plus the layer's
    retention reaches past the submission time plus the challenge
-   period. The blobs hold the claim's checkpoint list. The run inputs they
+   period. The blobs hold the claim's checkpoint hashes. The run inputs they
    hold are recorded by one hash, and not judged: a stage input that was not
    posted is a fault of the checkpoint that names it.
 
-On a challenge, at submission: it is about the checkpoint the claim lists at
-that stage, the stage names an approved program, it is admitted on its own
-bytes, and the
+On a challenge, at submission: it gives a checkpoint that is not the one the
+claim lists at that stage, of an approved program, with an input list a proof
+can be made of, it is admitted on its own bytes, and the
 trace body is posted for the challenger it names, proven and retrievable past
 the submission time plus the fault-proof period.
 

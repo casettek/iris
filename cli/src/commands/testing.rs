@@ -43,6 +43,11 @@ pub(crate) enum TestCommand {
     /// Flip an interior fingerprint bit in a copy of a challenge's trace: the
     /// challenge a defender can refute with a fault proof.
     CorruptChallenge(fault::CorruptArgs),
+    /// Write and post the challenge a lying challenger would submit of an
+    /// honest claim: one that gives a wrongly linked checkpoint, which
+    /// Raster's proof dismisses, or the claim's own checkpoint under another
+    /// label, which the claim's checkpoint shown dismisses.
+    LyingChallenge(LyingChallengeArgs),
     /// Measure guest cycles and select a heavy fault window from a completed challenge.
     Profile(challenge_profile::ProfileArgs),
     /// Drive the local blockchains (blockchain/devstack/README.md): send
@@ -120,6 +125,42 @@ pub(crate) enum ClaimFaultArg {
     /// with the result stage run on that record. Of a claim whose claimed
     /// output is not the model's (`iwebs test claim --ids`).
     Verdict,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct LyingChallengeArgs {
+    /// The challenged claim's `claim_submission.json`, in the directory the
+    /// claim was built in.
+    #[arg(long)]
+    submission: PathBuf,
+
+    /// The stage the challenge is of.
+    #[arg(long)]
+    stage: String,
+
+    /// A lying claim's directory, as `test corrupt-claim` wrote it from the
+    /// challenged claim: the challenge gives its checkpoint of the stage.
+    /// Without it, the challenge gives the claim's own checkpoint under
+    /// another label.
+    #[arg(long = "from-claim")]
+    from_claim: Option<PathBuf>,
+
+    /// A trace commitment of a run of the stage (`commit.bin`).
+    #[arg(long)]
+    commitment: PathBuf,
+
+    /// The address the challenge is attributed to.
+    #[arg(long)]
+    challenger: String,
+
+    /// The stand-in data-availability layer's directory. As for `iwebs claim
+    /// check`.
+    #[arg(long = "da-dir")]
+    da_dir: Option<PathBuf>,
+
+    /// Where to write the challenge submission.
+    #[arg(long)]
+    out: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -260,6 +301,21 @@ pub(crate) fn run(command: TestCommand) -> Result<ExitCode> {
         }
         TestCommand::CorruptChallenge(args) => {
             fault::corrupt(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        TestCommand::LyingChallenge(args) => {
+            let base_dir =
+                std::env::current_dir().context("failed to resolve current directory")?;
+            let written = lies::lying_challenge(lies::LyingChallengeOptions {
+                submission_path: absolute(&base_dir, &args.submission),
+                stage: args.stage,
+                from_claim: args.from_claim.map(|path| absolute(&base_dir, &path)),
+                commitment_path: absolute(&base_dir, &args.commitment),
+                challenger: args.challenger,
+                da_dir: args.da_dir.map(|path| absolute(&base_dir, &path)),
+                out_path: absolute(&base_dir, &args.out),
+            })?;
+            println!("challenge submission: {}", written.display());
             Ok(ExitCode::SUCCESS)
         }
         TestCommand::Profile(args) => {

@@ -54,9 +54,9 @@ IWEBS does not enforce a verdict. Whoever relies on one does.
   a claim of it, which posts what a verification's record holds: its inputs and
   checkpoints go to Celestia, and the claim to contracts on an EVM
   blockchain. Anyone can check the claim by running the model themselves,
-  and a claim that is wrong is caught: either the contract voids it on the
-  spot, or a challenger replays the one stage that differs and the claimer
-  has to answer with a proof.
+  and a claim that is wrong is caught: a challenger replays the one stage
+  whose checkpoint is not its own and gives that checkpoint, and the claimer
+  has to refute it.
 
 [How IWEBS works](docs/protocol/overview.md) is the whole of both.
 
@@ -98,9 +98,9 @@ takes.
 | Command | What it does |
 | --- | --- |
 | `iwebs claim fetch` | Read a submitted claim back from the layer into a new directory, with the case it posted. A challenger starts here. |
-| `iwebs claim audit` | Ask of a fetched claim what no replay shows and a contract judges itself: that every stage's input list can be read and every record is read from the check the result stage read, and of a wiring proof whether it is of this claim. Nothing is run. A fault found voids the claim on the spot. |
-| `iwebs challenge build` | Hold a posted claim to the pipeline's wiring with Raster's checks. For one wired rightly, run every stage and replay through Raster the first whose output differs. |
-| `iwebs challenge post` | Post the replay's trace and write the challenge's submission. |
+| `iwebs claim audit` | Ask of a claim's checkpoints that are known (`--checkpoints`: your own run's, or what a defender showed) what a contract judges itself: that a stage's input list can be read and each record is read from the check the result stage read, and of a wiring proof whether it is of this claim. Nothing is run. A fault found voids the claim on the spot. |
+| `iwebs challenge build` | Run every stage on a posted claim's inputs, and replay through Raster the first whose checkpoint does not hash to the claim's. With `--shown`, give Raster's checks a checkpoint a defender showed. |
+| `iwebs challenge post` | Post the replay's trace and write the challenge's submission, with the challenger's own checkpoint of the stage. |
 | `iwebs challenge check` | Make the checks a contract makes when a challenge arrives. |
 | `iwebs evm challenge` | Write the contract call that submits the challenge. |
 
@@ -109,9 +109,11 @@ takes.
 | Command | What it does |
 | --- | --- |
 | `iwebs challenge fetch` | Read the trace a challenge names back from the layer. |
+| `iwebs challenge answer` | Say which way dismisses a challenge, from the claim's own checkpoint of the stage and the challenger's, and prove the challenger's linked wrongly when it is. |
 | `iwebs fault prove` | Prove that a challenger's trace gets a step wrong: a Raster fault proof. |
 | `iwebs fault check` | Check that this binary can prove. |
 | `iwebs evm fault-proof` | Write the contract call that answers a challenge with the proof. |
+| `iwebs evm dismissal` | Write the contract call that dismisses a challenge with a linking proof, or by showing the claim's checkpoint. |
 
 ### Configure a contract
 
@@ -153,6 +155,7 @@ Nothing under `iwebs test` is anything an honest party runs.
 | `iwebs test corrupt-claim` | Write the claim a lying claimer would submit: another output, an unapproved program, an input from nowhere, a held value in the wrong place, or a forged verdict. |
 | `iwebs test corrupt-checkpoints` | Copy a checkpoint hash list with one hash changed. |
 | `iwebs test corrupt-challenge` | Flip a bit in a copy of a challenge's trace: the challenge a defender can refute. |
+| `iwebs test lying-challenge` | Write the challenge a lying challenger would submit of an honest claim: a wrongly linked checkpoint, or the claim's own under another label. |
 | `iwebs test profile` | Measure guest cycles in a completed challenge and pick a heavy window to prove. |
 | `iwebs test devstack submit`, `replay`, `deployment` | Drive the local blockchains: send IWEBS's calls to the contracts there, and hold the contracts to IWEBS. |
 

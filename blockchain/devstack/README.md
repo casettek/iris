@@ -133,10 +133,11 @@ what it holds.
 [The blockchains](../../docs/blockchain/overview.md#starting-from-the-blockchains) says what
 each of these checks.
 
-## Show a fault no replay shows
+## Show a fault of a claim's header
 
-Before replaying anything, a challenger holds the fetched claim to its
-pipeline's structure with Raster's checks, and proves what they find:
+A challenger's build holds the fetched claim's header to its pipeline's
+structure with Raster's checks before it runs anything, and proves what they
+find:
 
 ```bash
 iwebs challenge build --specification specification.toml \
@@ -146,34 +147,70 @@ iwebs claim audit --submission fetched/claim_submission.json \
 iwebs test devstack submit fault --calls calls.json --call <n>
 ```
 
-`challenge build` prints `wiring: no fault`, or the fault and where the
-wrapped proof is. It needs a prover and Docker for the proof. The audit runs
-nothing: it asks what a contract judges itself (that every stage's input list
-can be read, and that each record is read from the check the result stage
-read) and whether the proof is of this claim, and prints each fault with the
-number of the call that shows it. The contract verifies the proof, or reads
-the claim's own checkpoints, and holds the claim void (`voided(claimId)`);
-there is no challenge to post and nothing for the claimer to answer.
-`iwebs evm wiring-proof --receipt <wiring_proof.bin>` alone prints what a
-contract is given and what it reads from the journal.
+A list of stages that is not the pipeline's is such a fault: `challenge build`
+prints it and where the wrapped proof is. It needs a prover and Docker for
+the proof. The contract verifies the proof and holds the claim void
+(`voided(claimId)`); there is no challenge to post and nothing for the claimer
+to answer. `iwebs evm wiring-proof --receipt <wiring_proof.bin>` alone prints
+what a contract is given and what it reads from the journal. To have such a
+claim, make the lie with `iwebs test corrupt-claim --submission ... --fault
+stages`, then post and submit it as above.
 
-To have such a claim, make the lie with `iwebs test corrupt-claim --submission ...
---fault program`, `--fault input`, `--fault arrangement [--input <name>]` or
-`--fault stages`, then post and submit it as above. The third gives a stage a
-value every challenger holds in a place the pipeline does not give it, such
-as another layer's weights. The last leaves the stage out.
+The audit runs nothing: it asks what a contract judges itself (that every
+stage's input list can be read, and that each record is read from the check
+the result stage read) and whether a proof is of this claim, and prints each
+fault with the number of the call that shows it. `--fault unreadable` and
+`--fault read-check --stage <an earlier stage of the last check>` make the two
+lies it finds, and `voidClaim` is shown each with no proof.
 
-`--fault unreadable` and `--fault read-check --stage <an earlier stage of the
-last check>` make the two lies a contract judges itself: `iwebs claim audit`
-finds each, and `voidClaim` is shown it with no proof.
+## Challenge a stage, and dismiss a challenge
 
-Two more lies are ones a replay shows, and neither Raster's checks nor an
-audit finds anything in them. `--fault output` (the default) states another
-output for a stage. `--fault verdict --stage <the last check>`, on a claim
-built with claimed ids that are not the model's (`claim build --output-ids`),
-states its record valid. Post and submit each as above, fetch it, and
-`challenge build --submission` replays the stage on the inputs its checkpoint
-names.
+Every other lie is in one checkpoint, and a challenger sees only that its
+hash is not its own. `challenge build --submission` replays the stage and
+builds a challenge of its own checkpoint of it, which `challenge post` and
+`test devstack submit challenge` take to the contract as above. Make such a
+claim with `iwebs test corrupt-claim --submission ...` and one of:
+
+- `--fault output` (the default): another output for a stage.
+- `--fault verdict --stage <the last check>`, on a claim built with claimed
+  ids that are not the model's (`claim build --output-ids`): its record
+  stated valid.
+- `--fault program`, `--fault input` or `--fault arrangement [--input
+  <name>]`: a stage linked otherwise than the pipeline links it. The last
+  gives a stage a value every challenger holds in a place the pipeline does
+  not give it, such as another layer's weights. Each keeps the honest output.
+
+Whoever defends the claim then says what dismisses the challenge:
+
+```bash
+iwebs challenge answer --specification specification.toml \
+  --submission <dir>/claim_submission.json --challenge <dir>/challenge_submission.json --prove
+iwebs test devstack submit dismissal --specification specification.toml \
+  --submission <dir>/claim_submission.json --challenge <dir>/challenge_submission.json \
+  [--receipt <answer>/linking_proof.bin]
+```
+
+For the first two lies the answer is a fault proof of an honest trace, which
+does not exist, so the challenge stands. For a linking lie the claim's
+checkpoint has the challenger's outputs, so the answer is `showing`, and the
+dismissal with no `--receipt` shows it. The checkpoint is then one anyone can
+open, and the challenger proves it linked wrongly and voids the claim:
+
+```bash
+iwebs challenge build --specification specification.toml \
+  --submission fetched/claim_submission.json --shown <the claim's directory> --prove-wiring
+iwebs claim audit --submission fetched/claim_submission.json \
+  --specification specification.toml --wiring-proof <wiring_proof.bin> --calls calls.json
+iwebs test devstack submit fault --calls calls.json --call <n>
+```
+
+To have a challenge an honest claim's defender dismisses, make one with
+`iwebs test lying-challenge --submission <claim_submission.json> --stage
+<stage> --commitment <commit.bin> --challenger 0x... --out <file>`. With
+`--from-claim <a lying claim's directory>` it gives that claim's wrongly
+linked checkpoint, and `challenge answer --prove` makes the linking proof
+that dismisses it. Without it, it gives the claim's own checkpoint under
+another label, which a showing dismisses.
 
 ## Answer a challenge with a fault proof
 

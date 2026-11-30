@@ -415,14 +415,21 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
             .with_context(|| format!("failed to create {}", stage_dir.display()))?;
         fs::write(stage_dir.join(INPUT_MANIFEST_JSON), manifest)?;
     }
-    let mut posting = PreparedPosting::read(dir)?
-        .with_checkpoints(&claimer, &fs::read(&hashes_path)?, &fs::read(&list_path)?)?
-        .with_input_manifests(
-            lying_manifests
-                .into_iter()
-                .map(|(_, manifest)| manifest)
-                .collect(),
-        )?;
+    // The directory holds every stage's input list, as a claim's own does:
+    // the lying ones above, and the rest as the claim the lie is made from
+    // has them. A claim's defender reads them there.
+    for checkpoint in &list.checkpoints {
+        let stage = stage_dir_name(&checkpoint.stage)?;
+        let from = dir.join(stage).join(INPUT_MANIFEST_JSON);
+        let to = options.out_dir.join(stage).join(INPUT_MANIFEST_JSON);
+        if to.exists() || !from.exists() {
+            continue;
+        }
+        fs::create_dir_all(options.out_dir.join(stage))
+            .with_context(|| format!("failed to create the directory of `{stage}`"))?;
+        fs::copy(&from, &to).with_context(|| format!("failed to copy {}", from.display()))?;
+    }
+    let mut posting = PreparedPosting::read(dir)?;
     for given in &mut posting.outputs {
         if left_out.is_some_and(|left_out| given.checkpoint as usize > left_out) {
             given.checkpoint -= 1;
@@ -447,11 +454,15 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
                 .outputs
                 .push(blockchain_rules::availability::WitnessedOutput {
                     checkpoint: *position as u32,
+                    stated: list.checkpoints[*position].clone(),
                     payload,
                     index,
                 }),
         }
     }
+    // The liar posts the hashes of its own list, and gives its proof each
+    // checkpoint as that list has it.
+    let mut posting = posting.with_checkpoints(&claimer, &list)?;
     if let Some((_, result)) = forged_outputs.last() {
         let stated = blockchain_host::posting::stated_results(&result.data, &result.index)
             .context("the forged result is not a result record")?;
@@ -587,4 +598,102 @@ fn check_and_result(check_dir: &Path, result_dir: &Path) -> Result<CheckAndResul
         .context("the check's output is not the result stage's input")?;
     let result = encode_output(&claim_result::run_native(&inputs)?)?;
     Ok(CheckAndResult { check, result })
+}
+
+#[derive(Debug, Clone)]
+pub struct LyingChallengeOptions {
+    /// The challenged claim's `claim_submission.json`, in the directory the
+    /// claim was built in.
+    pub submission_path: PathBuf,
+    /// The stage the challenge is of.
+    pub stage: String,
+    /// A lying claim's directory, as [`corrupt_claim`] wrote it from the
+    /// challenged claim: its checkpoint of the stage, with the input list
+    /// that commits to, is the one the challenge gives. With none, the
+    /// challenge gives the claim's own checkpoint under another label.
+    pub from_claim: Option<PathBuf>,
+    /// A trace commitment of a run of the stage (`commit.bin`).
+    pub commitment_path: PathBuf,
+    /// The address the challenge is attributed to.
+    pub challenger: String,
+    pub da_dir: Option<PathBuf>,
+    /// Where the challenge submission is written.
+    pub out_path: PathBuf,
+}
+
+/// The challenge a lying challenger submits of an honest claim, with its
+/// trace body posted: one a contract admits and the claim's defender
+/// dismisses.
+///
+/// With a lying claim to take a checkpoint from, the challenge gives a
+/// checkpoint that is linked wrongly, or runs another program, as that claim
+/// lies, and states another output than the stage's, as a run so linked
+/// would give: Raster's proof of the linking dismisses the challenge. With
+/// none, it gives the claim's own checkpoint under another label, which
+/// hashes to something else and is wrong in nothing: the claim's checkpoint,
+/// shown, dismisses it.
+///
+/// The trace is of a run of the stage, in the shape a contract takes. It is
+/// not held to the checkpoint here, and neither dismissal reads it.
+pub fn lying_challenge(options: LyingChallengeOptions) -> Result<PathBuf> {
+    ensure!(
+        is_address(&options.challenger),
+        "`{}` is not an address: give `0x` and 40 lowercase hex digits",
+        options.challenger
+    );
+    let claim: ClaimSubmission = read_json(&options.submission_path)?;
+    let claim_dir = parent(&options.submission_path)?;
+    let list = read_checkpoint_list(&claim_dir.join(CHECKPOINT_LIST_JSON))?;
+    let index = list
+        .checkpoints
+        .iter()
+        .position(|checkpoint| checkpoint.stage == options.stage)
+        .with_context(|| format!("the claim has no stage `{}`", options.stage))?;
+    let input_list = |dir: &Path, stage: &str| -> Result<Vec<u8>> {
+        let path = dir.join(stage_dir_name(stage)?).join(INPUT_MANIFEST_JSON);
+        fs::read(&path).with_context(|| format!("failed to read {}", path.display()))
+    };
+    let (checkpoint, input_manifest) = match &options.from_claim {
+        Some(lying_dir) => {
+            let lying = read_checkpoint_list(&lying_dir.join(CHECKPOINT_LIST_JSON))?;
+            let checkpoint = lying
+                .checkpoints
+                .get(index)
+                .filter(|checkpoint| checkpoint.stage == options.stage)
+                .with_context(|| {
+                    format!(
+                        "{} has no `{}` at checkpoint {index}",
+                        lying_dir.display(),
+                        options.stage
+                    )
+                })?
+                .clone();
+            let input_manifest = input_list(lying_dir, &checkpoint.stage)?;
+            // A lying claim states the honest output for the stage, which a
+            // showing answers. A challenger that linked the stage wrongly
+            // has the output of that run, which is another.
+            let mut checkpoint = checkpoint;
+            checkpoint.output_sha256 = corrupt_hash(&checkpoint.output_sha256);
+            checkpoint.output_commitment = corrupt_hash(&checkpoint.output_commitment);
+            (checkpoint, input_manifest)
+        }
+        None => {
+            let mut checkpoint = list.checkpoints[index].clone();
+            let input_manifest = input_list(claim_dir, &checkpoint.stage)?;
+            checkpoint.stage.push_str("_relabelled");
+            (checkpoint, input_manifest)
+        }
+    };
+    let layer = blockchain_host::posting::open_layer(options.da_dir.as_deref())?;
+    let submission = blockchain_host::claim_check::challenge_submission(
+        &claim.checkpoints_root,
+        index as u32,
+        &checkpoint,
+        &input_manifest,
+        &options.commitment_path,
+        &options.challenger,
+        layer.as_ref(),
+    )?;
+    write_json(&options.out_path, &submission)?;
+    Ok(options.out_path)
 }

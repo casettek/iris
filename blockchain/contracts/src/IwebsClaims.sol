@@ -8,6 +8,7 @@ import "./DataRootOracle.sol";
 import "./RasterJournal.sol";
 import "./RasterClaim.sol";
 import "./InputManifest.sol";
+import "./IwebsChallenge.sol";
 import {IRiscZeroVerifier} from "risc0/IRiscZeroVerifier.sol";
 
 /// Where a claim and a challenge arrive, and the checks made of each on
@@ -20,18 +21,25 @@ import {IRiscZeroVerifier} from "risc0/IRiscZeroVerifier.sol";
 /// block and what it holds. And Celestia's block roots come from a trusted
 /// relayer through `DataRootOracle`.
 ///
-/// A challenge is answered with a Raster fault proof of the challenger's
-/// trace (`submitFaultProof`), which this contract verifies for real: the
-/// Groth16 proof through RISC Zero's verifier, and what its journal says
-/// against the challenge it holds.
+/// A claim posts the hashes of its checkpoints, and a challenge gives the
+/// challenger's own checkpoint of one stage with the trace of its run
+/// (`submitChallenge`). Whoever defends the claim refutes that checkpoint: by
+/// a Raster fault proof of the trace (`submitFaultProof`), by a proof of
+/// Raster's check program that it is linked wrongly, or by showing that the
+/// claim's own has the same outputs (`dismissChallenge`). The proofs are
+/// verified for real: the Groth16 proof through RISC Zero's verifier, and
+/// what its journal says against the challenge held. The checks of all three
+/// are `IwebsChallenge`'s.
 ///
-/// How a claim's stages are wired is Raster's to judge. A claim carries
-/// Raster's header, and a proof of Raster's check program that states a fault
-/// of it voids the claim (`voidClaim`), verified the same way. The header is
-/// made here, from the procedure and from what the claim posted. Two things
-/// this contract judges itself after a claim arrives, because Raster's proof
-/// cannot: that a stage's input list can be read, and that the check a
-/// claim's record is read from is the one its result stage read.
+/// A fault a challenger sees with no hidden checkpoint voids a claim at once
+/// (`voidClaim`). A claim carries Raster's header, made here from the
+/// procedure and from what the claim posted, and a proof of Raster's check
+/// program that states a fault of it voids the claim. Two things this
+/// contract judges itself, because Raster's proof cannot: that a stage's
+/// input list can be read, and that the check a claim's record is read from
+/// is the one its result stage read. Each reads the claim's own checkpoints,
+/// which a challenger holds where their hashes are its own or where a
+/// dismissal showed one.
 ///
 /// What follows from any of it is not here: the clocks that close a claim or
 /// a challenge, bonds, how several challenges of one claim are settled, and
@@ -56,34 +64,6 @@ contract IwebsClaims {
     bytes32 public immutable authorizationImageId;
     /// Raster's check program: the one a wiring proof is a proof of.
     bytes32 public immutable pipelineCheckImageId;
-
-    struct Accepted {
-        bytes32 procedure;
-        address claimer;
-        uint32 checkpointCount;
-        bytes32 checkpointsRoot;
-        uint64 submittedAt;
-        /// Raster's claim digest: the hash of the header made of the claim,
-        /// which a wiring proof names.
-        bytes32 claimDigest;
-        /// The digest of the records the claim stated.
-        bytes32 statedDigest;
-    }
-
-    struct Admitted {
-        bytes32 claimId;
-        address challenger;
-        uint32 stage;
-        bytes32 traceHeaderDigest;
-        bytes32 claimedOutput;
-        uint64 challengedAt;
-        /// The disputed checkpoint's program and inputs: what a fault proof
-        /// of the challenger's trace has to be about.
-        bytes32 program;
-        bytes32 inputCommitment;
-        /// When a fault proof showed the challenger's trace false, or zero.
-        uint64 dismissedAt;
-    }
 
     /// A claim a challenger showed void, the stage it pointed at and when.
     struct Voided {
@@ -125,14 +105,8 @@ contract IwebsClaims {
     error AnotherForms(uint256 inference);
     error AnotherResult(uint256 inference);
     error AnotherConsensus();
-    // What was posted.
-    error NothingPosted();
-    error NotIncluded(uint256 blob);
-    error ExpiresTooSoon(uint256 blob);
-    error NotProven(uint256 blob);
-    error AnotherSubmitter(uint256 blob);
+    // What was posted. The checks of each blob are `IwebsChallenge`'s.
     error CheckpointsNotPosted();
-    error TraceBodyNotPosted();
     // The records the claim's proof states.
     error RecordsNotStated();
     error NotTheResultStage();
@@ -140,18 +114,9 @@ contract IwebsClaims {
     error NoCheck(uint256 inference);
     error NotACheck(uint256 inference);
     error AnotherStatedRecord(uint256 inference);
-    // A challenge.
-    error UnknownClaim(bytes32 id);
-    error ChallengePeriodOver();
-    error NotTheCheckpoint();
-    error UnapprovedProgram(bytes32 program);
-    error OutputNotDisputed();
-    // The shape of a challenger's trace: `raster_prover::challenge`'s
-    // admission of it.
-    error TraceTooShort();
-    error WindowSizeNotProtocol();
-    error NonCanonicalBitsPerItem();
     // A fault pointed at with no replay. The first two say there is none.
+    error UnknownClaim(bytes32 id);
+    error NotTheCheckpoint();
     error NoFault();
     error AlreadyVoided(bytes32 id);
     error NotTheInputManifest();
@@ -159,16 +124,8 @@ contract IwebsClaims {
     error NoStatedCheck();
     error NotTheStatedRecords();
     error AnotherClaim();
-
-    // A fault proof.
-    error UnknownChallenge(bytes32 id);
-    error AlreadyDismissed(bytes32 id);
     error NotAFaultVerdict();
-    error TransitionImageIdMismatch();
     error AuthorizationImageIdMismatch();
-    error AnotherTraceCommitment();
-    error AnotherProgram();
-    error AnotherInputManifest();
     error ProofNotVerified();
 
     constructor(
@@ -217,10 +174,12 @@ contract IwebsClaims {
 
         _checkInferences(procedure, claim);
         _checkOrigin(procedure, claim);
-        _checkPosted(claim.availability, claim.claimer, uint64(block.timestamp) + challengePeriod);
+        IwebsChallenge.checkPosted(
+            oracle, attester, retention, claim.availability, claim.claimer, uint64(block.timestamp) + challengePeriod
+        );
         _checkHolds(claim);
         bytes32 statedDigest = _checkStatedRecords(procedure, claim);
-        bytes32 claimDigest = _checkHeader(claim);
+        (bytes32 claimDigest, bytes32 headerStart) = _checkHeader(claim);
 
         claims[claimId] = Accepted({
             procedure: claim.procedure,
@@ -229,7 +188,8 @@ contract IwebsClaims {
             checkpointsRoot: claim.checkpointsRoot,
             submittedAt: uint64(block.timestamp),
             claimDigest: claimDigest,
-            statedDigest: statedDigest
+            statedDigest: statedDigest,
+            headerStart: headerStart
         });
         emit ClaimAccepted(claimId, claim.procedure, claim.claimer, claim.checkpointsRoot);
     }
@@ -335,39 +295,6 @@ contract IwebsClaims {
         }
     }
 
-    // ---------------------------------------------------------------- posted
-
-    /// `check_posted`: every blob is in a block whose root the oracle has, is
-    /// retrievable until `neededUntil`, is attested, and was posted for
-    /// `submitter`.
-    function _checkPosted(PostedBlob[] memory blobs, address submitter, uint64 neededUntil) private view {
-        if (blobs.length == 0) revert NothingPosted();
-        for (uint256 i = 0; i < blobs.length; i++) {
-            (bytes32 dataRoot, uint64 time) = oracle.blockOf(blobs[i].height);
-            if (time == 0 || dataRoot != blobs[i].dataRoot) revert NotIncluded(i);
-            if (time + retention < neededUntil) revert ExpiresTooSoon(i);
-            if (_signer(IwebsEncoding.attestationDigest(blobs[i]), blobs[i].signature) != attester) {
-                revert NotProven(i);
-            }
-            if (blobs[i].contents.submitter != submitter) revert AnotherSubmitter(i);
-        }
-    }
-
-    function _signer(bytes32 digest, bytes memory signature) private pure returns (address) {
-        if (signature.length != 65) {
-            return address(0);
-        }
-        bytes32 r;
-        bytes32 s;
-        uint8 v;
-        assembly {
-            r := mload(add(signature, 0x20))
-            s := mload(add(signature, 0x40))
-            v := byte(0, mload(add(signature, 0x60)))
-        }
-        return ecrecover(digest, v, r, s);
-    }
-
     function _has(bytes32[] memory values, bytes32 wanted) private pure returns (bool) {
         for (uint256 i = 0; i < values.length; i++) {
             if (values[i] == wanted) return true;
@@ -377,8 +304,9 @@ contract IwebsClaims {
 
     /// Raster's claim digest: the hash of the header `RasterClaim` makes of
     /// the claim, from the procedure and from the run inputs the claim
-    /// posted, taken here in the order its blobs state them.
-    function _checkHeader(Claim memory claim) private view returns (bytes32) {
+    /// posted, taken here in the order its blobs state them. With it, the
+    /// hash of that header up to its checkpoints root.
+    function _checkHeader(Claim memory claim) private view returns (bytes32, bytes32) {
         uint256 count;
         for (uint256 i = 0; i < claim.availability.length; i++) {
             count += claim.availability[i].contents.runInputs.length;
@@ -486,56 +414,43 @@ contract IwebsClaims {
 
     // ------------------------------------------------------------- challenge
 
-    /// Take a challenge, ABI-encoded, and admit it or revert with why not. It
-    /// disputes the output of one stage of an accepted claim: the challenger
-    /// opens the claim's checkpoint at that stage, states the output its own
-    /// run of the stage ends in, and has posted the body of its trace.
+    /// Take a challenge, ABI-encoded, and admit it or revert with why not:
+    /// `IwebsChallenge.admit`.
     function submitChallenge(bytes calldata encoded) external returns (bytes32 challengeId) {
-        Challenge memory challenge = abi.decode(encoded, (Challenge));
-        Accepted memory claim = claims[challenge.claimId];
-        if (claim.submittedAt == 0) revert UnknownClaim(challenge.claimId);
-        if (block.timestamp > claim.submittedAt + challengePeriod) revert ChallengePeriodOver();
+        bytes32 claimId;
+        address challenger;
+        uint32 stage;
+        (challengeId, claimId, challenger, stage) = IwebsChallenge.admit(
+            claims,
+            challenges,
+            IwebsChallenge.Posting({
+                registry: registry,
+                oracle: oracle,
+                attester: attester,
+                retention: retention,
+                challengePeriod: challengePeriod,
+                faultProofPeriod: faultProofPeriod
+            }),
+            encoded
+        );
+        emit ChallengeAdmitted(challengeId, claimId, challenger, stage);
+    }
 
-        _open(claim, challenge.stage, challenge.checkpoint, challenge.path);
-        // A stage that names a program outside the approved set is not a
-        // matter for a replay: Raster's check program proves the claim
-        // wired wrongly, and `voidClaim` takes that proof.
-        if (registry.stageOf(claim.procedure, challenge.checkpoint.program) == bytes32(0)) {
-            revert UnapprovedProgram(challenge.checkpoint.program);
-        }
-        if (challenge.claimedOutput == challenge.checkpoint.outputSha256) revert OutputNotDisputed();
-        // The trace is in the one shape the protocol fixes for its length. A
-        // window the challenger chose, or another packing of the fingerprint,
-        // is a trace no defender is held to answer.
-        uint64 window = IwebsEncoding.protocolWindow(challenge.header.fingerprintLen);
-        if (window == 0) revert TraceTooShort();
-        if (challenge.header.windowSize != window) revert WindowSizeNotProtocol();
-        if (challenge.header.bitsPerItem != IwebsEncoding.protocolBitsPerItem(window)) {
-            revert NonCanonicalBitsPerItem();
-        }
-        bytes32 traceHeaderDigest = IwebsEncoding.traceHeaderDigest(challenge.header);
+    /// Show a challenger's trace false with a Raster fault proof:
+    /// `IwebsChallenge.faultProof`.
+    function submitFaultProof(bytes calldata encoded) external {
+        (bytes32 challengeId, bytes32 claimId) =
+            IwebsChallenge.faultProof(challenges, verifier, transitionImageId, authorizationImageId, encoded);
+        emit ChallengeDismissed(challengeId, claimId);
+    }
 
-        _checkPosted(challenge.availability, challenge.challenger, uint64(block.timestamp) + faultProofPeriod);
-        bool body;
-        for (uint256 i = 0; i < challenge.availability.length; i++) {
-            body = body || _has(challenge.availability[i].contents.traceBodies, traceHeaderDigest);
-        }
-        if (!body) revert TraceBodyNotPosted();
-
-        challengeId = sha256(abi.encode(challenge));
-        if (challenges[challengeId].challengedAt != 0) revert AlreadySubmitted(challengeId);
-        challenges[challengeId] = Admitted({
-            claimId: challenge.claimId,
-            challenger: challenge.challenger,
-            stage: challenge.stage,
-            traceHeaderDigest: traceHeaderDigest,
-            claimedOutput: challenge.claimedOutput,
-            challengedAt: uint64(block.timestamp),
-            program: challenge.checkpoint.program,
-            inputCommitment: challenge.checkpoint.inputCommitment,
-            dismissedAt: 0
-        });
-        emit ChallengeAdmitted(challengeId, challenge.claimId, challenge.challenger, challenge.stage);
+    /// Dismiss a challenge by a proof that its checkpoint is linked wrongly,
+    /// or by showing the claim's own checkpoint: `IwebsChallenge.dismiss`.
+    function dismissChallenge(bytes calldata encoded) external {
+        (bytes32 challengeId, bytes32 claimId) = IwebsChallenge.dismiss(
+            claims, challenges, verifier, authorizationImageId, pipelineCheckImageId, encoded
+        );
+        emit ChallengeDismissed(challengeId, claimId);
     }
 
     /// Hold a presented checkpoint to its place in a claim's list.
@@ -665,46 +580,5 @@ contract IwebsClaims {
             }
         }
         return (false, 0);
-    }
-
-    // -----------------------------------------------------------------------
-    // A fault proof
-    // -----------------------------------------------------------------------
-
-    /// Show a challenger's trace false: `encoded` is a `FaultProof`, a Raster
-    /// fault proof as `iwebs fault prove` writes it.
-    ///
-    /// A challenge states that honest execution of the disputed checkpoint's
-    /// program on its inputs gives another output, and posts the trace of
-    /// that execution. A fault proof is a window of that trace re-executed in
-    /// RISC Zero, ending at a step the trace gets wrong. So the challenge is
-    /// dismissed when the proof is one of Raster's transition program, has
-    /// reached that verdict, and is about this challenge: the trace it posted,
-    /// the checkpoint's program and the checkpoint's inputs. These are the
-    /// checks of `raster_core::pipeline::defend` for a refutation, made here.
-    ///
-    /// Anyone may send it: the proof says the same whoever holds it. No clock
-    /// is read, and nothing follows from a dismissal yet.
-    function submitFaultProof(bytes calldata encoded) external {
-        FaultProof memory proof = abi.decode(encoded, (FaultProof));
-        Admitted storage challenge = challenges[proof.challengeId];
-        if (challenge.challengedAt == 0) revert UnknownChallenge(proof.challengeId);
-        if (challenge.dismissedAt != 0) revert AlreadyDismissed(proof.challengeId);
-
-        FaultVerdict memory verdict = RasterJournal.read(proof.journal);
-        if (!verdict.finished) revert NotAFaultVerdict();
-        // The journal names the programs its own earlier steps and its inputs
-        // were checked by. A proof that names others was checked by nothing
-        // this contract knows.
-        if (verdict.transitionImageId != transitionImageId) revert TransitionImageIdMismatch();
-        if (verdict.authorizationImageId != authorizationImageId) revert AuthorizationImageIdMismatch();
-        if (verdict.refutedTrace != challenge.traceHeaderDigest) revert AnotherTraceCommitment();
-        if (verdict.program != challenge.program) revert AnotherProgram();
-        if (verdict.inputManifest != challenge.inputCommitment) revert AnotherInputManifest();
-
-        _verify(proof.seal, transitionImageId, proof.journal);
-
-        challenge.dismissedAt = uint64(block.timestamp);
-        emit ChallengeDismissed(proof.challengeId, challenge.claimId);
     }
 }

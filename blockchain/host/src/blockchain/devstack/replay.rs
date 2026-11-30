@@ -70,11 +70,19 @@ const CHECK_OF: &[(&str, &str)] = &[
     ("MissingPinnedInput", "submission: Raster's header"),
     ("InputNotPosted", "submission: Raster's header"),
     ("NotTheCheckpoint", "challenge: of the claim's checkpoint"),
+    ("NotDisputed", "challenge admission: another checkpoint"),
     (
         "UnapprovedProgram",
-        "challenge admission: the stage names an approved program",
+        "challenge admission: another checkpoint",
     ),
-    ("OutputNotDisputed", "challenge: admitted on its own bytes"),
+    (
+        "NotTheInputManifest",
+        "challenge admission: another checkpoint",
+    ),
+    (
+        "UnreadableInputList",
+        "challenge admission: another checkpoint",
+    ),
     ("TraceTooShort", "challenge: admitted on its own bytes"),
     (
         "WindowSizeNotProtocol",
@@ -103,9 +111,6 @@ fn check_name(check: &str) -> String {
         .replace("the second inference's ", "");
     if check.contains("posted, proven and retrievable") {
         return String::from("posted");
-    }
-    if check.starts_with("challenge: about the claim's checkpoint") {
-        return String::from("challenge: of the claim's checkpoint");
     }
     // The longest name the check starts with: one name is the start of
     // another (`submission: procedure` and `submission: procedure kind`).
@@ -724,27 +729,72 @@ pub fn challenge(
         None,
         None,
     )?;
-    // The output the claim's own checkpoint states: nothing is disputed.
     let stage = honest["stage"]
         .as_u64()
         .context("the challenge names no stage")? as usize;
-    let trace = procedure_definition::read_checkpoint_list(
-        &claim_path.with_file_name(procedure_definition::CHECKPOINT_LIST_JSON),
+    // The checkpoint a challenge gives is the challenger's own. One of an
+    // unapproved program, one that commits to another input list than the
+    // one given, and one whose list no proof can be made of are refused.
+    let own =
+        procedure_definition::read_json::<blockchain_rules::checks::ChallengeSubmission>(path)?
+            .checkpoint()
+            .context("the challenge's commitment is not one stage's checkpoint")?;
+    let commitment_of = |checkpoint: &procedure_definition::Checkpoint| -> Result<Value> {
+        Ok(json!(blockchain_rules::checks::dispute_commitment(
+            checkpoint
+        )
+        .context(
+            "the checkpoint is not one a dispute can be built from"
+        )?))
+    };
+    let mut unapproved = own.clone();
+    unapproved.program_commitment = "33".repeat(32);
+    let unapproved = commitment_of(&unapproved)?;
+    case(
+        "unapproved-program",
+        &|s| s["challenge"]["pipeline_commitment_bytes"] = unapproved.clone(),
+        None,
+        None,
     )?;
-    let stated = hex::decode(
-        &trace
+    case(
+        "another-list",
+        &|s| s["input_manifest"] = json!("{}"),
+        None,
+        None,
+    )?;
+    let no_list = "not a list";
+    let mut unreadable = own.clone();
+    unreadable.input_commitment = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(no_list.as_bytes()))
+    };
+    let unreadable = commitment_of(&unreadable)?;
+    case(
+        "unreadable-list",
+        &|s| {
+            s["challenge"]["pipeline_commitment_bytes"] = unreadable.clone();
+            s["input_manifest"] = json!(no_list);
+        },
+        None,
+        None,
+    )?;
+    // The claim's own checkpoint, which only a directory that holds the
+    // claim's checkpoints can give: nothing is disputed.
+    let list_path = claim_path.with_file_name(procedure_definition::CHECKPOINT_LIST_JSON);
+    if list_path.is_file() {
+        let claimed = procedure_definition::read_checkpoint_list(&list_path)?
             .checkpoints
             .get(stage)
             .with_context(|| format!("the claim has no checkpoint {stage}"))?
-            .output_sha256,
-    )
-    .context("the checkpoint's output hash is not hex")?;
-    case(
-        "undisputed",
-        &|s| s["challenge"]["claimed_output"] = json!(stated),
-        None,
-        None,
-    )?;
+            .clone();
+        let undisputed = commitment_of(&claimed)?;
+        case(
+            "undisputed",
+            &|s| s["challenge"]["pipeline_commitment_bytes"] = undisputed.clone(),
+            None,
+            None,
+        )?;
+    }
     // A trace in another shape than the protocol fixes for its length: a
     // window the challenger chose, another packing, or too short to have
     // one.
@@ -854,6 +904,7 @@ pub fn faults(
     specification: &Path,
     path: &Path,
     wiring_proof: Option<&Path>,
+    checkpoints: Option<&Path>,
 ) -> Result<()> {
     let mut replay = Replay::default();
 
@@ -868,12 +919,14 @@ pub fn faults(
         specification_path: specification.to_path_buf(),
         pins_path: None,
         wiring_proof_path: wiring_proof.map(Path::to_path_buf),
+        checkpoints_dir: checkpoints.map(Path::to_path_buf),
     })?;
     procedure_definition::write_json(
         &path.with_file_name("replay-audit-calls.json"),
         &audit.calls,
     )?;
     println!("checkpoints: {}", audit.checkpoints);
+    println!("checkpoints known: {}", audit.known);
     println!("input lists read: {}", audit.input_lists_read);
     println!("records held to their check: {}", audit.records_held);
     println!("faults: {}", audit.faults.len());

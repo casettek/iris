@@ -3,52 +3,202 @@
 use super::*;
 
 #[test]
-fn a_challenged_stage_is_disputed_or_void_by_its_own_program_id() {
+fn a_challenge_gives_a_checkpoint_of_its_own() {
     let claim = Claim::honest();
+    let opened = claim.opened();
+    let admit = |stage: u32, own: &Checkpoint, list: &[u8]| {
+        opened.admit_challenge(&pins().programs, stage, own, list)
+    };
+    // A challenger whose run of the layer ended in another output.
+    let own = checkpoint("range_p0_l0", LAYER, &claim.manifests[1], &[], b"another");
     assert_eq!(
-        claim
-            .opened()
-            .admit_stage_challenge(&pins().programs, 2, &claim.list.checkpoints[2]),
+        admit(1, &own, &claim.manifests[1]),
         Ok(StageAdmission::Disputed {
-            program_commitment: hex::encode(CHECK)
+            program_commitment: hex::encode(LAYER)
         })
     );
     assert_eq!(first_unapproved_stage(&pins().programs, &claim.list), None);
 
-    // A claimer that swapped a program in the middle of its pipeline, or
-    // named none, and committed to that.
+    // The claim's own checkpoint disputes nothing, whoever gives it. The
+    // producers a checkpoint names are no part of what it commits to.
+    assert_eq!(
+        admit(1, &claim.list.checkpoints[1], &claim.manifests[1]),
+        Err(ChallengeRefusal::NotDisputed { stage: 1 })
+    );
+    let mut pointed = claim.list.checkpoints[1].clone();
+    pointed.input_sources.clear();
+    assert_eq!(
+        admit(1, &pointed, &claim.manifests[1]),
+        Err(ChallengeRefusal::NotDisputed { stage: 1 })
+    );
+    // It is a checkpoint of that stage and no other.
+    assert!(matches!(
+        admit(2, &claim.list.checkpoints[1], &claim.manifests[1]),
+        Ok(StageAdmission::Disputed { .. })
+    ));
+    assert_eq!(
+        admit(4, &own, &claim.manifests[1]),
+        Err(ChallengeRefusal::UnknownStage {
+            challenged: 4,
+            stages: 4
+        })
+    );
+
+    // A program no stage of the procedure runs, or none.
     for program in [hex::encode([3; 32]), String::new()] {
-        let mut checkpoints = claim.list.checkpoints.clone();
-        checkpoints[1].program_commitment = program.clone();
-        let swapped = Claim::of(checkpoints, claim.manifests.clone());
+        let mut unapproved = own.clone();
+        unapproved.program_commitment = program.clone();
         assert_eq!(
-            swapped.opened().admit_stage_challenge(
-                &pins().programs,
-                1,
-                &swapped.list.checkpoints[1]
-            ),
+            admit(1, &unapproved, &claim.manifests[1]),
             Ok(StageAdmission::UnapprovedProgram {
                 program_commitment: program
             })
         );
-        assert_eq!(
-            first_unapproved_stage(&pins().programs, &swapped.list),
-            Some(1)
-        );
-        // The stages around it are still ordinary disputes.
-        assert!(matches!(
-            swapped.opened().admit_stage_challenge(
-                &pins().programs,
-                2,
-                &swapped.list.checkpoints[2]
-            ),
-            Ok(StageAdmission::Disputed { .. })
-        ));
     }
+
+    // The input list is the one the checkpoint commits to, in the form a
+    // proof can be made of.
+    assert!(matches!(
+        admit(1, &own, &claim.manifests[2]),
+        Err(ChallengeRefusal::NotTheInputManifest { stage: 1, .. })
+    ));
+    let unreadable = checkpoint("range_p0_l0", LAYER, b"not a list", &[], b"another");
+    assert_eq!(
+        admit(1, &unreadable, b"not a list"),
+        Err(ChallengeRefusal::UnreadableInputList { stage: 1 })
+    );
 }
 
 #[test]
-fn a_challenge_must_present_the_list_and_the_checkpoint_the_claim_committed() {
+fn a_challenge_is_dismissed_by_a_linking_proof_or_by_a_showing() {
+    use raster_core::pipeline_structure::challenge::PipelineFaultJournal;
+    use raster_core::pipeline_structure::checks::PipelineFaultKind;
+
+    let claim = Claim::honest();
+    let opened = claim.opened();
+    let claimed = &claim.list.checkpoints[1];
+    // A challenger's checkpoint of the layer: on other inputs, to another
+    // output.
+    let own = checkpoint("range_p0_l0", LAYER, &claim.manifests[2], &[], b"another");
+
+    // The header a linking proof is of: the claim's, with the challenger's
+    // checkpoint in the stage's place.
+    let mut swapped = claim.submission.clone();
+    swapped.checkpoints_root = opened.swapped_root(1, &own).unwrap();
+    assert_ne!(swapped.checkpoints_root, claim.submission.checkpoints_root);
+    assert_eq!(
+        opened.swapped_root(1, claimed).unwrap(),
+        claim.submission.checkpoints_root
+    );
+    let digest = |submission: &ClaimSubmission| {
+        submission
+            .claim_digest(&structure(), &registered(), &submission.posted_run_inputs())
+            .unwrap()
+    };
+    let journal = |claim_digest, structure_digest, fault| PipelineFaultJournal {
+        claim_digest,
+        structure_digest,
+        fault,
+        authorization_image_id: None,
+    };
+    let dismisses = |journal: &PipelineFaultJournal| {
+        opened.linking_proof_dismisses(
+            &structure(),
+            &registered(),
+            &claim.submission,
+            1,
+            &own,
+            journal,
+        )
+    };
+    let input = || PipelineFaultKind::Input {
+        stage: 1,
+        parameter: String::from("activations"),
+    };
+    assert_eq!(
+        dismisses(&journal(digest(&swapped), STRUCTURE, input())),
+        Ok(())
+    );
+    assert_eq!(
+        dismisses(&journal(
+            digest(&swapped),
+            STRUCTURE,
+            PipelineFaultKind::Identity { stage: 1 }
+        )),
+        Ok(())
+    );
+    // A fault of another stage, or of no stage: a header with one checkpoint
+    // swapped can have a fault its challenger did not make.
+    for fault in [
+        PipelineFaultKind::Identity { stage: 2 },
+        PipelineFaultKind::Input {
+            stage: 3,
+            parameter: String::from("check"),
+        },
+        PipelineFaultKind::Layout { repeat: None },
+        PipelineFaultKind::Result,
+    ] {
+        assert_eq!(
+            dismisses(&journal(digest(&swapped), STRUCTURE, fault)),
+            Err(ChallengeRefusal::NotALinkingFault)
+        );
+    }
+    // A proof of the claim's own header is a fault of the claim, and one of
+    // another structure is of another pipeline.
+    assert_eq!(
+        dismisses(&journal(digest(&claim.submission), STRUCTURE, input())),
+        Err(ChallengeRefusal::AnotherClaim)
+    );
+    assert_eq!(
+        dismisses(&journal(digest(&swapped), [3; 32], input())),
+        Err(ChallengeRefusal::AnotherClaim)
+    );
+
+    // The cheat a showing answers: the claim's own checkpoint under another
+    // label, with an honest trace. No proof refutes a right checkpoint.
+    let mut relabelled = claimed.clone();
+    relabelled.stage = String::from("range");
+    assert!(matches!(
+        opened.admit_challenge(&pins().programs, 1, &relabelled, &claim.manifests[1]),
+        Ok(StageAdmission::Disputed { .. })
+    ));
+    let shows = |shown: &Checkpoint, list: &[u8], own: &Checkpoint| {
+        opened.showing_dismisses(1, shown, list, own)
+    };
+    assert_eq!(shows(claimed, &claim.manifests[1], &relabelled), Ok(()));
+    // A challenger with another output is not answered by a showing.
+    assert_eq!(
+        shows(claimed, &claim.manifests[1], &own),
+        Err(ChallengeRefusal::AnotherOutput { stage: 1 })
+    );
+    // What is shown is the claim's own checkpoint and its own list.
+    assert!(matches!(
+        shows(&relabelled, &claim.manifests[1], &relabelled),
+        Err(ChallengeRefusal::NotTheCheckpoint { stage: 1, .. })
+    ));
+    assert!(matches!(
+        shows(claimed, &claim.manifests[2], &relabelled),
+        Err(ChallengeRefusal::NotTheInputManifest { stage: 1, .. })
+    ));
+
+    // Which way a defender takes, from its own checkpoint and the
+    // challenger's.
+    assert_eq!(dismissal(claimed, &relabelled), Dismissal::Showing);
+    assert_eq!(dismissal(claimed, &own), Dismissal::LinkingProof);
+    let mut another_program = claimed.clone();
+    another_program.program_commitment = hex::encode([3; 32]);
+    another_program.output_sha256 = hex::encode([3; 32]);
+    assert_eq!(
+        dismissal(claimed, &another_program),
+        Dismissal::LinkingProof
+    );
+    let mut another_output = claimed.clone();
+    another_output.output_sha256 = hex::encode([3; 32]);
+    assert_eq!(dismissal(claimed, &another_output), Dismissal::FaultProof);
+}
+
+#[test]
+fn the_hashes_presented_are_the_list_the_claim_committed() {
     let claim = Claim::honest();
     let mut other = claim.hashes.clone();
     other.extend_from_slice(claim.hashes.split(|byte| *byte == b'\n').next().unwrap());
@@ -60,21 +210,9 @@ fn a_challenge_must_present_the_list_and_the_checkpoint_the_claim_committed() {
 
     let opened = claim.opened();
     assert_eq!(opened.len(), 4);
-    assert_eq!(
-        opened.admit_stage_challenge(&pins().programs, 4, &claim.list.checkpoints[2]),
-        Err(ChallengeRefusal::UnknownStage {
-            challenged: 4,
-            stages: 4
-        })
-    );
-    // A challenger cannot present a checkpoint of its own for a stage: a
-    // program id the claimer did not commit to proves nothing.
+    // A checkpoint that is not the claim's opens nowhere in its list.
     let mut forged = claim.list.checkpoints[1].clone();
     forged.program_commitment = hex::encode([3; 32]);
-    assert!(matches!(
-        opened.admit_stage_challenge(&pins().programs, 1, &forged),
-        Err(ChallengeRefusal::NotTheCheckpoint { stage: 1, .. })
-    ));
 
     // Something that is not a hash list, and a list of nothing.
     assert_eq!(
@@ -411,47 +549,4 @@ fn a_header_is_made_from_the_procedure_and_what_the_claim_posted() {
     assert!(!is_of(&journal([3; 32], STRUCTURE)));
     assert!(!is_of(&journal(rasters.header.digest(), [3; 32])));
     assert!(!is_of(&journal(moved.digest(), STRUCTURE)));
-}
-
-#[test]
-fn only_a_differing_output_is_settled_by_a_replay() {
-    let recomputed = Claim::honest().list.checkpoints[2].clone();
-    let claimed = |change: fn(&mut Checkpoint)| {
-        let mut claimed = Claim::honest().list.checkpoints[2].clone();
-        change(&mut claimed);
-        settlement(&claimed, &recomputed)
-    };
-    assert_eq!(claimed(|_| {}), Settlement::Nothing);
-    assert_eq!(
-        claimed(|c| c.output_sha256 = hex::encode([3; 32])),
-        Settlement::Replay
-    );
-    assert_eq!(
-        claimed(|c| c.output_commitment = hex::encode([3; 32])),
-        Settlement::Replay
-    );
-    assert_eq!(
-        claimed(|c| c.input_commitment = hex::encode([3; 32])),
-        Settlement::Inputs
-    );
-    // The producers a checkpoint names are no part of what it commits to.
-    assert_eq!(
-        claimed(|c| {
-            c.input_sources.insert(String::from("activations"), 0);
-        }),
-        Settlement::Nothing
-    );
-    // A claim that names another program is settled by the program check
-    // even when its output differs too.
-    assert_eq!(
-        claimed(|c| {
-            c.program_commitment = hex::encode([3; 32]);
-            c.output_sha256 = hex::encode([3; 32]);
-        }),
-        Settlement::ProgramCheck
-    );
-    assert_eq!(
-        claimed(|c| c.stage = String::from("check_c1")),
-        Settlement::StageOrder
-    );
 }

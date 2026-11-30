@@ -9,6 +9,9 @@ pub(crate) enum SubmitWhat {
     Claim,
     Challenge,
     FaultProof,
+    /// A dismissal by a linking proof (`--receipt`), or by showing the
+    /// claim's own checkpoint.
+    Dismissal,
     Fault,
 }
 
@@ -53,7 +56,8 @@ pub(crate) enum DevstackCommand {
         /// The `challenge_submission.json` that `challenge post` wrote.
         #[arg(long)]
         challenge: Option<PathBuf>,
-        /// The `fault.receipt` that `fault prove` wrote.
+        /// The `fault.receipt` that `fault prove` wrote, or for a dismissal
+        /// the `linking_proof.bin` that `challenge answer --prove` wrote.
         #[arg(long)]
         receipt: Option<PathBuf>,
         /// The calls `iwebs claim audit --calls` wrote.
@@ -89,6 +93,10 @@ pub(crate) enum DevstackCommand {
         /// --prove-wiring` wrote it (`wiring_proof.bin`).
         #[arg(long = "wiring-proof")]
         wiring_proof: Option<PathBuf>,
+        /// With `faults`: a directory that holds checkpoints of the claim, as
+        /// for `iwebs claim audit --checkpoints`.
+        #[arg(long)]
+        checkpoints: Option<PathBuf>,
     },
 }
 
@@ -169,6 +177,13 @@ pub(crate) fn run(command: DevstackCommand) -> Result<ExitCode> {
                         &need(&challenge, "--challenge")?,
                         &need(&receipt, "--receipt")?,
                     )?,
+                    SubmitWhat::Dismissal => devstack::submit::dismissal(
+                        &node,
+                        specification.as_ref().map(&at).as_deref(),
+                        &need(&submission, "--submission")?,
+                        &need(&challenge, "--challenge")?,
+                        receipt.as_ref().map(&at).as_deref(),
+                    )?,
                     SubmitWhat::Fault => devstack::submit::fault(
                         &node,
                         &need(&calls, "--calls")?,
@@ -188,6 +203,7 @@ pub(crate) fn run(command: DevstackCommand) -> Result<ExitCode> {
                 submission,
                 challenge,
                 wiring_proof,
+                checkpoints,
             } => {
                 let node = devstack::Node::open()?;
                 let layer = posting::open_layer(None)?;
@@ -209,6 +225,7 @@ pub(crate) fn run(command: DevstackCommand) -> Result<ExitCode> {
                         &specification,
                         &submission,
                         wiring_proof.as_ref().map(&at).as_deref(),
+                        checkpoints.as_ref().map(&at).as_deref(),
                     )?,
                 }
                 Ok(ExitCode::SUCCESS)

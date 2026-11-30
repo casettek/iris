@@ -39,7 +39,8 @@ contract HeldClaims is IwebsClaims {
             checkpointsRoot: root,
             submittedAt: 1,
             claimDigest: claimDigest,
-            statedDigest: statedDigest
+            statedDigest: statedDigest,
+            headerStart: bytes32(0)
         });
     }
 }

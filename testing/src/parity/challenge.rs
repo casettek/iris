@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
-use blockchain_rules::checks::{dispute_digest, settlement, stage_challenge, Settlement};
+use blockchain_rules::checks::{dismissal, dispute_digest, stage_challenge, Dismissal};
 use inference_manifest::{file_sha256, ModelManifest};
 use inference_prompt::RunConfig;
 use procedure_definition::pipeline_manifest::{self, InputValue, PipelineManifest};
@@ -222,15 +222,15 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
             "a claim that states another result was written as one a contract would take"
         );
 
-        // The lies no replay shows: a checkpoint that names a program outside
-        // the approved set, one whose input is not its producer's output, one
-        // that names other fixed data than the import's, and one that names
-        // a run input the claim did not post. A contract takes each claim,
-        // since nothing at arrival reads that checkpoint, and none of them
-        // is a fault a contract judges itself. Each is a claim wired
-        // otherwise than the pipeline: Raster's checks find it at the
-        // checkpoint that lies, with nothing run, and a proof of them voids
-        // the claim.
+        // The lies about how a stage is linked: a checkpoint that names a
+        // program outside the approved set, one whose input is not its
+        // producer's output, one that names other fixed data than the
+        // import's, and one that names a run input the claim did not post. A
+        // contract takes each claim, since nothing at arrival reads that
+        // checkpoint, and none of them is a fault a contract judges itself.
+        // A challenger sees only that the checkpoint's hash is not its own,
+        // and challenges the stage with its own checkpoint like any other
+        // (`challenge_posted_lie`).
         let layer = blockchain_host::posting::open_layer(None)?;
         let procedure = blockchain_host::claim_check::spec_procedure(&specification, None)?;
         for (fault, out) in [
@@ -298,6 +298,7 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
                     specification_path: specification.to_path_buf(),
                     pins_path: None,
                     wiring_proof_path: None,
+                    checkpoints_dir: lie.submission_path.parent().map(Path::to_path_buf),
                 })?;
             // Every input list can be read and every record is read from its
             // check: what a contract judges itself finds nothing.
@@ -307,31 +308,17 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
                 audit.faults[0].fault,
                 audit.faults[0].checkpoint
             );
-            // Raster's checks find the checkpoint, from the pipeline's
-            // structure alone. The challenger's build reports it and ends
-            // there, with no stage run.
-            let challenge_dir = scenario.dir.join(format!("{out}-challenge"));
-            fs::create_dir_all(&challenge_dir)?;
-            let log = challenge_dir.join("challenge.log");
-            let mut run = command(scenario.exe, scenario.root);
-            run.current_dir(&challenge_dir)
-                .args(["challenge", "build", "--specification"])
-                .arg(&specification)
-                .arg("--submission")
-                .arg(&fetched.submission_path);
-            logged(run, &log).with_context(|| format!("`{out}`: challenge of the posted claim"))?;
-            let text = fs::read_to_string(&log)?;
-            ensure!(
-                text.contains(&wiring_fault_at(lie.checkpoint_index)),
-                "`{out}`: Raster's checks did not find the lie at checkpoint {}: see {}",
-                lie.checkpoint_index,
-                log.display()
-            );
-            ensure!(
-                has_line(&text, NO_STAGE_RUN) && !text.contains("stage to replay"),
-                "`{out}`: the challenger ran a claim Raster's checks found wired wrongly: see {}",
-                log.display()
-            );
+            replays.push(challenge_posted_lie(
+                scenario,
+                out,
+                &format!("{out}-posted"),
+                &specification,
+                &procedure,
+                &honest,
+                &lie,
+                &fetched.submission_path,
+                layer.as_ref(),
+            )?);
         }
     }
 
@@ -663,15 +650,6 @@ pub(super) fn run_challenge_scenario(scenario: &Scenario) -> Result<Value> {
     Ok(json!(replays))
 }
 
-/// The start of the line `challenge build` prints when Raster's checks find
-/// a checkpoint wired otherwise than the pipeline wires it.
-/// What `challenge build` ends on for a claim that is wired wrongly.
-const NO_STAGE_RUN: &str = "no stage is run: the claim is void as it is wired";
-
-fn wiring_fault_at(checkpoint: usize) -> String {
-    format!("wiring fault at checkpoint {checkpoint} (")
-}
-
 fn has_line(log: &str, wanted: &str) -> bool {
     log.lines().any(|line| line.trim() == wanted)
 }
@@ -864,11 +842,11 @@ fn replay_stage_dir(scenario: &Scenario, name: &str, stage: &str) -> Result<Path
         .join(stage))
 }
 
-/// Ties the challenger's replay to the claimer's own checkpoint for the stage,
-/// as a contract would. Records which rule settles the difference between the
-/// claimed checkpoint and the honest one. When that rule is a replay, the
-/// Raster stage challenge built from the claimer's checkpoint and the
-/// challenger's trace must be one Raster itself admits, about that checkpoint.
+/// Ties the challenger's replay to the challenge it makes of the stage: the
+/// Raster stage challenge built from the challenger's own checkpoint and its
+/// trace must be one Raster's rule admits, about that checkpoint. Records
+/// which way the claim's defender would have to take to dismiss it, from the
+/// claimed checkpoint and the honest one.
 fn dispute_tie(
     scenario: &Scenario,
     name: &str,
@@ -882,46 +860,246 @@ fn dispute_tie(
         outcome["settled_by"] = json!("missing checkpoint");
         return Ok(outcome);
     };
-    let rule = settlement(&claimed, &honest);
-    outcome["settled_by"] = json!(match rule {
-        Settlement::StageOrder => "stage order",
-        Settlement::ProgramCheck => "program check",
-        Settlement::Inputs => "inputs",
-        Settlement::Replay => "replay",
-        Settlement::Nothing => "nothing",
+    outcome["settled_by"] = json!(match dismissal(&claimed, &honest) {
+        Dismissal::Showing => "showing",
+        Dismissal::FaultProof => "replay",
+        Dismissal::LinkingProof => "linking",
     });
-    if rule != Settlement::Replay {
-        return Ok(outcome);
-    }
     let replay = replay_stage_dir(scenario, name, stage)?;
     let commitment = CommitmentFile::read_memory(&replay.join("commit.bin"))?;
-    let challenge = stage_challenge(
-        &claimed,
-        commitment.header(),
-        &file_sha256(&replay.join("output.bin"))?,
-    )
-    .with_context(|| {
-        format!("`{name}`: no Raster challenge can be built from the claimed checkpoint")
-    })?;
-    let admitted = blockchain_host::stage_challenge::verify_challenge(&challenge)
-        .map_err(|refusal| anyhow::anyhow!("`{name}`: Raster refuses the challenge: {refusal}"))?;
     ensure!(
-        Some(admitted.pipeline_digest) == dispute_digest(&claimed),
-        "`{name}`: the admitted challenge is not about the claimed checkpoint"
+        file_sha256(&replay.join("output.bin"))? == honest.output_sha256,
+        "`{name}`: the replay does not end in the output honest execution states"
     );
-    // The same trace against the honest checkpoint disputes nothing, and
-    // Raster refuses it: a challenge has to state another output.
-    let undisputed = stage_challenge(
-        &honest,
-        commitment.header(),
-        &file_sha256(&replay.join("output.bin"))?,
-    )
-    .context("no Raster challenge can be built from the honest checkpoint")?;
+    let challenge = stage_challenge(&honest, commitment.header(), &honest.output_sha256)
+        .with_context(|| {
+            format!("`{name}`: no Raster challenge can be built from the challenger's checkpoint")
+        })?;
+    let admitted = blockchain_host::stage_challenge::verify_challenge(&challenge)
+        .map_err(|refusal| anyhow::anyhow!("`{name}`: the challenge is refused: {refusal}"))?;
     ensure!(
-        blockchain_host::stage_challenge::verify_challenge(&undisputed).is_err(),
-        "`{name}`: Raster admitted a challenge that disputes nothing"
+        Some(admitted.pipeline_digest) == dispute_digest(&honest),
+        "`{name}`: the admitted challenge is not about the challenger's checkpoint"
+    );
+    // A challenge states the output its own checkpoint holds, and no other.
+    let misstated = stage_challenge(&honest, commitment.header(), &"5b".repeat(32))
+        .context("no Raster challenge can be built from the challenger's checkpoint")?;
+    ensure!(
+        blockchain_host::stage_challenge::verify_challenge(&misstated).is_err(),
+        "`{name}`: a challenge that states another output than its checkpoint was admitted"
     );
     outcome["raster_admits"] = json!(true);
+    Ok(outcome)
+}
+
+/// A posted claim that lies about one checkpoint, as a challenger and the
+/// claim's defender meet it.
+///
+/// The challenger has the claim's hashes and no checkpoint of it. Its build,
+/// from the directory `claim fetch` wrote, first differs at the stage that
+/// lies and replays it. The challenge it makes is of its own checkpoint of
+/// the stage, with the input list its replay ran on, and a contract admits
+/// it.
+///
+/// The defender has the claim's own checkpoint. Which way it would have to
+/// take follows from the two ([`dismissal`]), and none dismisses an honest
+/// challenge of a lie:
+///
+/// - another output on the same program and inputs: a fault proof of an
+///   honest trace, which does not exist;
+/// - another program or other inputs: Raster's proof that the challenger's
+///   checkpoint is linked wrongly, and Raster's checks find it linked rightly;
+/// - the same outputs: the claim's checkpoint shown, which a contract takes,
+///   and the checkpoint shown is then one Raster's checks fault, so their
+///   proof voids the claim.
+///
+/// Last, the lie the other way round, for a lie about linking: the lying
+/// checkpoint given by a challenger of the claim it was made from. Raster's
+/// checks fault it, so their proof dismisses that challenge.
+///
+/// `source` is the claim the lie was made from, whose checkpoints are the
+/// ones honest execution makes. `case` names the directory the challenger
+/// works in.
+#[allow(clippy::too_many_arguments)]
+fn challenge_posted_lie(
+    scenario: &Scenario,
+    name: &str,
+    case: &str,
+    specification: &Path,
+    procedure: &blockchain_rules::registry::Procedure,
+    source: &ClaimBuildResult,
+    lie: &crate::lies::CorruptedClaim,
+    fetched_submission: &Path,
+    layer: &dyn blockchain_host::posting::PostingLayer,
+) -> Result<Value> {
+    use blockchain_host::posted::{parent, stage_dir_name, INPUT_MANIFEST_JSON};
+    use blockchain_host::wiring::{Found, Wiring};
+    use blockchain_rules::checks::{CheckpointHashes, ClaimSubmission};
+
+    let stage = lie.stage.as_str();
+    let challenge_dir = scenario.dir.join(case).join("challenge");
+    fs::create_dir_all(&challenge_dir)?;
+    let log = challenge_dir.join("challenge.log");
+    let mut run = command(scenario.exe, scenario.root);
+    run.current_dir(&challenge_dir)
+        .args(["challenge", "build", "--specification"])
+        .arg(specification)
+        .arg("--submission")
+        .arg(fetched_submission);
+    let built = logged(run, &log);
+    let text = fs::read_to_string(&log)?;
+    let mut outcome = json!({
+        "case": name,
+        "stage": stage,
+        "contract_takes_the_lying_claim": true,
+        "replayed": false,
+    });
+    ensure!(
+        has_line(&text, &format!("stage to replay: {stage}")),
+        "`{name}`: the challenger did not go to replay `{stage}`: see {}",
+        log.display()
+    );
+    // The last check is under the replay window on the pinned models, so its
+    // replay does not commit.
+    if let Err(error) = built {
+        ensure!(
+            !long_enough_to_challenge(stage)
+                && text.contains("trace length outside commitment limits"),
+            "`{name}`: challenge of the posted claim: {error:#}"
+        );
+        return Ok(outcome);
+    }
+    ensure!(
+        has_line(&text, &format!("divergence found: {stage}")),
+        "`{name}`: the challenge is not of `{stage}`"
+    );
+
+    // The challenge: the challenger's own checkpoint of the stage, which is
+    // the one honest execution makes, with the list and trace of its replay.
+    let index = lie.checkpoint_index;
+    let honest_list = read_checkpoint_list(&source.checkpoint_list_path)?;
+    let own = &honest_list.checkpoints[index];
+    let replay = replay_stage_dir(scenario, case, stage)?;
+    let own_list = fs::read(replay.join("input_manifest.json"))?;
+    ensure!(
+        file_sha256(&replay.join("input_manifest.json"))? == own.input_commitment
+            && file_sha256(&replay.join("output.bin"))? == own.output_sha256,
+        "`{name}`: the replay is not the run of `{stage}` honest execution makes"
+    );
+    let commitment = CommitmentFile::read_memory(&replay.join("commit.bin"))?;
+    let challenge =
+        stage_challenge(own, commitment.header(), &own.output_sha256).with_context(|| {
+            format!("`{name}`: no Raster challenge can be built from the challenger's checkpoint")
+        })?;
+    let admitted = blockchain_host::stage_challenge::verify_challenge(&challenge)
+        .map_err(|refusal| anyhow::anyhow!("`{name}`: the challenge is refused: {refusal}"))?;
+    ensure!(
+        Some(admitted.pipeline_digest) == dispute_digest(own),
+        "`{name}`: the admitted challenge is not about the challenger's checkpoint"
+    );
+    let claim: ClaimSubmission = read_json(&lie.submission_path)?;
+    let submission = blockchain_host::claim_check::challenge_submission(
+        &claim.checkpoints_root,
+        index as u32,
+        own,
+        &own_list,
+        &replay.join("commit.bin"),
+        "0x000000000000000000000000000000000000c4a2",
+        layer,
+    )?;
+    let rejection = blockchain_host::claim_check::check_challenge(
+        procedure,
+        &lie.submission_path,
+        &submission,
+        layer,
+        blockchain_host::posting::now()?,
+    )?
+    .rejection();
+    ensure!(
+        rejection.is_none(),
+        "`{name}`: a contract refuses the challenge: {rejection:?}"
+    );
+    outcome["replayed"] = json!(true);
+    outcome["raster_admits"] = json!(true);
+    outcome["contract_admits"] = json!(true);
+
+    // The claim's defender, which holds the lying checkpoint.
+    let lie_dir = parent(&lie.submission_path)?;
+    let lying = read_checkpoint_list(&lie_dir.join(procedure_definition::CHECKPOINT_LIST_JSON))?;
+    let claimed = &lying.checkpoints[index];
+    let claimed_list = fs::read(
+        lie_dir
+            .join(stage_dir_name(&claimed.stage)?)
+            .join(INPUT_MANIFEST_JSON),
+    )?;
+    let run_manifest = blockchain_host::answer::run_manifest(&source.pipeline_dir)?;
+    let way = dismissal(claimed, own);
+    outcome["defender"] = json!(match way {
+        Dismissal::FaultProof => "a fault proof of an honest trace: there is none",
+        Dismissal::LinkingProof => {
+            let swapped = Wiring::read_swapped(
+                &run_manifest,
+                &claim,
+                procedure,
+                &lying,
+                lie_dir,
+                index as u32,
+                own,
+                &own_list,
+            )?;
+            let found = swapped.stage(index as u32)?;
+            ensure!(
+                found.is_none(),
+                "`{name}`: Raster's checks fault the checkpoint honest execution makes: {found:?}"
+            );
+            "a linking proof of a rightly linked checkpoint: there is none"
+        }
+        Dismissal::Showing => {
+            CheckpointHashes::open(&claim, &fs::read(&lie.hashes_path)?)
+                .and_then(|hashes| {
+                    hashes.showing_dismisses(index as u32, claimed, &claimed_list, own)
+                })
+                .map_err(|refusal| {
+                    anyhow::anyhow!(
+                        "`{name}`: the claim's checkpoint is not one to show: {refusal}"
+                    )
+                })?;
+            let shown = Wiring::read(&run_manifest, &claim, procedure, &lying, lie_dir)?.first()?;
+            ensure!(
+                shown.as_ref().and_then(Found::checkpoint) == Some(index as u32),
+                "`{name}`: Raster's checks do not fault the checkpoint shown: {shown:?}"
+            );
+            "its checkpoint shown, which Raster's proof then voids the claim on"
+        }
+    });
+
+    // The other way round: the lying checkpoint, given by a challenger of
+    // the claim the lie was made from.
+    if way != Dismissal::FaultProof {
+        let honest_claim: ClaimSubmission = read_json(
+            source
+                .claim_submission_path
+                .as_ref()
+                .context("the source claim wrote no submission")?,
+        )?;
+        let reversed = Wiring::read_swapped(
+            &run_manifest,
+            &honest_claim,
+            procedure,
+            &honest_list,
+            &source.pipeline_dir,
+            index as u32,
+            claimed,
+            &claimed_list,
+        )?
+        .stage(index as u32)?;
+        ensure!(
+            matches!(reversed, Some(Found::Fault { .. })),
+            "`{name}`: Raster's checks do not fault the lying checkpoint as a challenger's: \
+             {reversed:?}"
+        );
+        outcome["as_a_challenge"] = json!("dismissed by a linking proof");
+    }
     Ok(outcome)
 }
 
@@ -929,8 +1107,9 @@ fn dispute_tie(
 /// posts its own checkpoint list and submits its claim, which a contract
 /// takes: nothing at arrival tells a false output from a true one. The
 /// challenger posts its trace body and submits the Raster stage challenge
-/// about the claimer's checkpoint. A contract admits it; one whose body was
-/// not posted, or is gone before a defender's window ends, it refuses.
+/// about its own checkpoint of the stage. A contract admits it; one whose
+/// body was not posted, or is gone before a defender's window ends, it
+/// refuses.
 fn contract_challenge(
     scenario: &Scenario,
     name: &str,
@@ -966,14 +1145,10 @@ fn contract_challenge(
     let layer = layer.as_ref();
     let now = blockchain_host::posting::now()?;
 
-    // What the liar posts: the honest claim's data, with the lying hashes and
-    // checkpoints in place of the honest ones.
+    // What the liar posts: the honest claim's data, with the lying hashes in
+    // place of the honest ones.
     let posting = blockchain_host::posting::PreparedPosting::read(&honest.pipeline_dir)?
-        .with_checkpoints(
-            &claim.claimer,
-            &fs::read(&list_path)?,
-            &fs::read(dir.join(procedure_definition::CHECKPOINT_LIST_JSON))?,
-        )?;
+        .with_checkpoints(&claim.claimer, lying)?;
     claim.availability = posting
         .post(layer)
         .with_context(|| format!("`{name}`: posting the lying claim's data"))?;
@@ -1001,12 +1176,13 @@ fn contract_challenge(
         .with_context(|| format!("the lying claim has no `{stage}`"))?;
     let replay = replay_stage_dir(scenario, name, stage)?;
     let challenger = "0x000000000000000000000000000000000000c4a1";
+    let own = read_checkpoint_list(&honest.checkpoint_list_path)?.checkpoints[index].clone();
     let submission = blockchain_host::claim_check::challenge_submission(
         &claim.checkpoints_root,
         index as u32,
-        &lying.checkpoints[index],
+        &own,
+        &fs::read(replay.join("input_manifest.json"))?,
         &replay.join("commit.bin"),
-        &file_sha256(&replay.join("output.bin"))?,
         challenger,
         layer,
     )?;
@@ -1046,8 +1222,8 @@ fn contract_challenge(
         );
     }
     // The challenger's side of the same claim: read back from the layer into
-    // a directory that holds nothing else, it is the liar's hashes and
-    // checkpoints exactly, with every stage's input manifest.
+    // a directory that holds nothing else, it is the liar's hashes exactly,
+    // and none of its checkpoints or their input lists.
     let fetched =
         blockchain_host::posted::fetch_claim(blockchain_host::posted::FetchClaimOptions {
             submission_path: claim_path.clone(),
@@ -1061,24 +1237,22 @@ fn contract_challenge(
         .submission_path
         .parent()
         .context("the fetched claim has no directory")?;
-    for file in [
-        procedure_definition::CHECKPOINTS_TXT,
-        procedure_definition::CHECKPOINT_LIST_JSON,
-    ] {
-        ensure!(
-            fs::read(fetched_dir.join(file))? == fs::read(dir.join(file))?,
-            "`{name}`: the {file} read back from the layer is not the one posted"
-        );
-    }
-    for checkpoint in &lying.checkpoints {
-        let manifest = Path::new(&checkpoint.stage).join("input_manifest.json");
-        ensure!(
-            fs::read(fetched_dir.join(&manifest))?
-                == fs::read(honest.pipeline_dir.join(&manifest))?,
-            "`{name}`: the input manifest of `{}` read back from the layer is not the claim's",
-            checkpoint.stage
-        );
-    }
+    ensure!(
+        fs::read(fetched_dir.join(procedure_definition::CHECKPOINTS_TXT))?
+            == fs::read(dir.join(procedure_definition::CHECKPOINTS_TXT))?,
+        "`{name}`: the checkpoint hashes read back from the layer are not the ones posted"
+    );
+    ensure!(
+        !fetched_dir
+            .join(procedure_definition::CHECKPOINT_LIST_JSON)
+            .exists()
+            && lying
+                .checkpoints
+                .iter()
+                .all(|checkpoint| !fetched_dir.join(&checkpoint.stage).exists()),
+        "`{name}`: a checkpoint or an input list was read back from the layer, and a claim \
+         posts neither"
+    );
     // What the claim put on the layer, measured there: every byte of the
     // blobs it names, with the hashes and the checkpoints at the sizes of the
     // files that were posted.
@@ -1100,24 +1274,35 @@ fn contract_challenge(
     ensure!(
         checkpoints["checkpoint_hashes_bytes"].as_u64()
             == Some(fs::metadata(dir.join(procedure_definition::CHECKPOINTS_TXT))?.len())
-            && checkpoints["checkpoint_list_bytes"].as_u64()
-                == Some(fs::metadata(dir.join(procedure_definition::CHECKPOINT_LIST_JSON))?.len()),
-        "`{name}`: the checkpoints measured on the layer are not the size of the ones posted"
+            && checkpoints["bytes"].as_u64().is_some_and(|bytes| {
+                bytes
+                    < fs::metadata(dir.join(procedure_definition::CHECKPOINTS_TXT))
+                        .map(|file| file.len() + 16)
+                        .unwrap_or_default()
+            }),
+        "`{name}`: the checkpoints measured on the layer are more than the hashes posted"
     );
     outcome["posted_bytes"] = measured["bytes"].clone();
     // A lie about a stage's output is no fault to point at: every program is
     // approved and every input is its producer's output, so the claim is
-    // disputed by a replay or not at all.
+    // challenged by a replay or not at all. A challenger asks of the
+    // checkpoints it holds, which are its own run's where their hashes are
+    // the claim's: all but the one that lies.
     let audit = blockchain_host::audit::audit_claim(blockchain_host::audit::AuditClaimOptions {
         submission_path: fetched.submission_path.clone(),
         specification_path: specification.to_path_buf(),
         pins_path: None,
         wiring_proof_path: None,
+        checkpoints_dir: Some(honest.pipeline_dir.clone()),
     })?;
     ensure!(
-        audit.faults.is_empty() && audit.input_lists_read == lying.checkpoints.len(),
-        "`{name}`: an audit of a claim that lies only about an output found {} fault(s)",
-        audit.faults.len()
+        audit.faults.is_empty()
+            && audit.known == lying.checkpoints.len() - 1
+            && audit.input_lists_read == audit.known,
+        "`{name}`: an audit of a claim that lies only about an output found {} fault(s) in {} \
+         known checkpoints",
+        audit.faults.len(),
+        audit.known
     );
     outcome["audited_records"] = json!(audit.records_held);
     outcome["read_back_from_the_layer"] = json!(true);
@@ -1157,9 +1342,10 @@ fn contract_challenge(
 /// another stage's output, and the empty value where an earlier stage's
 /// output belongs. Each states the output of a run that was given the right
 /// value. A contract takes the claim and an audit finds nothing, since every
-/// input is one a challenger holds. Raster's checks find the stage that
-/// lies, and the challenger's build ends there with no stage run: their
-/// proof voids the claim.
+/// input is one a challenger holds. A challenger sees that the checkpoint's
+/// hash is not its own and challenges the stage. The claim's checkpoint has
+/// the challenger's outputs, so its defender can show it, and the checkpoint
+/// shown is one Raster's proof voids the claim on.
 ///
 /// The fifth is the lie of a claimer whose claimed output is not the
 /// model's: its last check states a valid record, and the result stage is
@@ -1181,7 +1367,6 @@ fn posted_lies(
     let procedure = blockchain_host::claim_check::spec_procedure(specification, None)?;
     let now = blockchain_host::posting::now()?;
     let liar = "0x00000000000000000000000000000000000011a3";
-    let challenger = "0x000000000000000000000000000000000000c4a2";
     let submission_of = |claim: &ClaimBuildResult, what: &str| {
         claim
             .claim_submission_path
@@ -1303,6 +1488,7 @@ fn posted_lies(
                 specification_path: specification.to_path_buf(),
                 pins_path: None,
                 wiring_proof_path: None,
+                checkpoints_dir: lie.submission_path.parent().map(Path::to_path_buf),
             })?;
         ensure!(
             audit.faults.is_empty(),
@@ -1312,117 +1498,19 @@ fn posted_lies(
             audit.faults[0].checkpoint
         );
 
-        let challenge_dir = dir.join("challenge");
-        fs::create_dir_all(&challenge_dir)?;
-        let log = challenge_dir.join("challenge.log");
-        let mut run = command(scenario.exe, scenario.root);
-        run.current_dir(&challenge_dir)
-            .args(["challenge", "build", "--specification"])
-            .arg(specification)
-            .arg("--submission")
-            .arg(&fetched.submission_path);
-        let built = logged(run, &log);
-        let text = fs::read_to_string(&log)?;
-        let mut outcome = json!({
-            "case": name,
-            "stage": stage,
-            "contract_takes_the_lying_claim": true,
-            "audit_faults": 0,
-            "wiring_fault": !forged,
-            "replayed": false,
-        });
-        // Raster's checks hold each stage to the one value the pipeline gives
-        // it, so they find a value in another place, and the build ends
-        // there with nothing run: their proof voids the claim. The forged
-        // verdict is wired as the pipeline is: only a replay shows it.
-        if !forged {
-            built.with_context(|| format!("`{name}`: challenge of the posted claim"))?;
-            ensure!(
-                text.contains(&wiring_fault_at(lie.checkpoint_index)),
-                "`{name}`: Raster's checks did not find the value in another place at \
-                 checkpoint {}",
-                lie.checkpoint_index
-            );
-            ensure!(
-                has_line(&text, NO_STAGE_RUN) && !text.contains("stage to replay"),
-                "`{name}`: the challenger ran a claim Raster's checks found wired wrongly"
-            );
-            outcomes.push(outcome);
-            continue;
-        }
-        ensure!(
-            has_line(&text, "wiring: no fault"),
-            "`{name}`: Raster's checks fault the wiring of a claim that is wired as the \
-             pipeline is"
-        );
-        ensure!(
-            has_line(&text, &format!("stage to replay: {stage}")),
-            "`{name}`: the challenger did not go to replay `{stage}`"
-        );
-        // The last check is under the replay window on the pinned models, so
-        // its replay does not commit.
-        if let Err(error) = built {
-            ensure!(
-                !long_enough_to_challenge(stage)
-                    && text.contains("trace length outside commitment limits"),
-                "`{name}`: challenge of the posted claim: {error:#}"
-            );
-            outcomes.push(outcome);
-            continue;
-        }
-        ensure!(
-            has_line(&text, &format!("divergence found: {stage}")),
-            "`{name}`: the challenge is not of `{stage}`"
-        );
-        let lying = read_checkpoint_list(
-            &dir.join("claim")
-                .join(procedure_definition::CHECKPOINT_LIST_JSON),
-        )?;
-        let claimed = &lying.checkpoints[lie.checkpoint_index];
-        let replay = replay_stage_dir(scenario, name, stage)?;
-        let output_sha256 = file_sha256(&replay.join("output.bin"))?;
-        // The replay ran on the input list the liar's checkpoint commits to.
-        ensure!(
-            file_sha256(&replay.join("input_manifest.json"))? == claimed.input_commitment,
-            "`{name}`: the replay is not on the inputs the lying checkpoint names"
-        );
-        let commitment = CommitmentFile::read_memory(&replay.join("commit.bin"))?;
-        let challenge = stage_challenge(claimed, commitment.header(), &output_sha256)
-            .with_context(|| {
-                format!("`{name}`: no Raster challenge can be built from the lying checkpoint")
-            })?;
-        let admitted =
-            blockchain_host::stage_challenge::verify_challenge(&challenge).map_err(|refusal| {
-                anyhow::anyhow!("`{name}`: Raster refuses the challenge: {refusal}")
-            })?;
-        ensure!(
-            Some(admitted.pipeline_digest) == dispute_digest(claimed),
-            "`{name}`: the admitted challenge is not about the lying checkpoint"
-        );
-        let submission = blockchain_host::claim_check::challenge_submission(
-            &claim.checkpoints_root,
-            lie.checkpoint_index as u32,
-            claimed,
-            &replay.join("commit.bin"),
-            &output_sha256,
-            challenger,
-            layer,
-        )?;
-        let rejection = blockchain_host::claim_check::check_challenge(
+        let source = if forged { not_greedy } else { honest };
+        let mut outcome = challenge_posted_lie(
+            scenario,
+            name,
+            name,
+            specification,
             &procedure,
-            &lie.submission_path,
-            &submission,
+            source,
+            &lie,
+            &fetched.submission_path,
             layer,
-            now,
-        )?
-        .rejection();
-        ensure!(
-            rejection.is_none(),
-            "`{name}`: a contract refuses the challenge: {rejection:?}"
-        );
-        outcome["replayed"] = json!(true);
-        outcome["raster_admits"] = json!(true);
-        outcome["contract_admits"] = json!(true);
+        )?;
+        outcome["audit_faults"] = json!(0);
         outcomes.push(outcome);
     }
     Ok(outcomes)

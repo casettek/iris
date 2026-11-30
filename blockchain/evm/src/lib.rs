@@ -728,32 +728,30 @@ fn checkpoint_token(checkpoint: &Checkpoint) -> Result<Token> {
 }
 
 /// A challenge as `IwebsClaims.submitChallenge` takes it: of the claim a
-/// contract knows by `claim_id`, with the claim's checkpoint at the disputed
-/// stage and the path that opens it.
+/// contract knows by `claim_id`, with the hash the claim has at the disputed
+/// stage and the path that opens it, the challenger's own checkpoint of the
+/// stage and the input list that commits to.
 pub fn challenge_token(
     claim_id: &[u8; 32],
     submission: &ChallengeSubmission,
-    checkpoint: &Checkpoint,
+    claimed: &str,
     path: &[String],
 ) -> Result<Token> {
-    let claimed_output: [u8; 32] = submission
-        .challenge
-        .claimed_output
-        .as_slice()
-        .try_into()
-        .ok()
-        .context("the challenge's claimed output is not 32 bytes")?;
+    let own = submission
+        .checkpoint()
+        .context("the challenge's commitment is not one stage's checkpoint")?;
     if path.is_empty() {
-        bail!("a challenge opens its checkpoint with a path");
+        bail!("a challenge opens the claim's hash of its stage with a path");
     }
     Ok(Token::Tuple(vec![
         Token::Word(*claim_id),
         Token::address(&submission.challenger)?,
         Token::number(u64::from(submission.stage)),
-        checkpoint_token(checkpoint)?,
+        checkpoint_token(&own)?,
+        Token::hash(claimed)?,
         hashes_token(path)?,
+        Token::Bytes(submission.input_manifest.as_bytes().to_vec()),
         trace_header_token(&submission.challenge.trace_commitment_header)?,
-        Token::Word(claimed_output),
         blobs_token(&submission.availability)?,
     ]))
 }
@@ -895,13 +893,77 @@ pub fn shown_fault_token(claim_id: &[u8; 32], shown: &Shown) -> Result<Token> {
 pub fn challenge_id(
     claim_id: &[u8; 32],
     submission: &ChallengeSubmission,
-    checkpoint: &Checkpoint,
+    claimed: &str,
     path: &[String],
 ) -> Result<[u8; 32]> {
     Ok(Sha256::digest(abi_encode(&challenge_token(
-        claim_id, submission, checkpoint, path,
+        claim_id, submission, claimed, path,
     )?))
     .into())
+}
+
+// ---------------------------------------------------------------------------
+// A dismissal with no fault proof of the trace
+// ---------------------------------------------------------------------------
+
+/// A way to dismiss a challenge and what shows it: `Dismissal` in the
+/// contracts.
+pub enum Dismissed<'a> {
+    /// A proof of Raster's check program that the challenger's checkpoint is
+    /// linked wrongly: its journal as RISC Zero wrote it, the Groth16 seal as
+    /// RISC Zero's verifier takes it, and the claim's header up to its
+    /// checkpoints root.
+    Linking {
+        journal: &'a [u8],
+        seal: &'a [u8],
+        header_start: &'a [u8],
+    },
+    /// The claim's own checkpoint at the challenged stage, with the path
+    /// that opens it, and the bytes of the input list it commits to.
+    Showing {
+        checkpoint: &'a Checkpoint,
+        path: &'a [String],
+        input_manifest: &'a [u8],
+    },
+}
+
+/// A dismissal as `IwebsClaims.dismissChallenge` takes it. The fields a way
+/// does not use are sent empty.
+pub fn dismissal_token(challenge_id: &[u8; 32], dismissed: &Dismissed) -> Result<Token> {
+    let no_checkpoint = Checkpoint {
+        program_commitment: "00".repeat(32),
+        input_commitment: "00".repeat(32),
+        output_commitment: "00".repeat(32),
+        output_sha256: "00".repeat(32),
+        ..Checkpoint::default()
+    };
+    let none: &[String] = &[];
+    let (way, journal, seal, header_start): (u64, &[u8], &[u8], &[u8]) = match dismissed {
+        Dismissed::Linking {
+            journal,
+            seal,
+            header_start,
+        } => (0, journal, seal, header_start),
+        Dismissed::Showing { .. } => (1, &[], &[], &[]),
+    };
+    let (checkpoint, path, manifest): (&Checkpoint, &[String], &[u8]) = match dismissed {
+        Dismissed::Showing {
+            checkpoint,
+            path,
+            input_manifest,
+        } => (checkpoint, path, input_manifest),
+        Dismissed::Linking { .. } => (&no_checkpoint, none, &[]),
+    };
+    Ok(Token::Tuple(vec![
+        Token::Word(*challenge_id),
+        Token::number(way),
+        Token::Bytes(journal.to_vec()),
+        Token::Bytes(seal.to_vec()),
+        Token::Bytes(header_start.to_vec()),
+        checkpoint_token(checkpoint)?,
+        hashes_token(path)?,
+        Token::Bytes(manifest.to_vec()),
+    ]))
 }
 
 // ---------------------------------------------------------------------------
@@ -999,12 +1061,16 @@ pub struct CheckVerdict {
     pub structure_digest: [u8; 32],
     /// The program a stage's input list was read by, when one was read.
     pub authorization_image_id: Option<[u8; 32]>,
+    /// Which fault: 0 a stage's program, 1 an input a stage loaded, 2 the
+    /// list of stages, 3 the result.
+    pub kind: u8,
+    /// The stage of the first two kinds, and zero for the others.
+    pub stage: u32,
 }
 
 /// Read a check journal's bytes as `RasterJournal.readCheck` does: `None` for
 /// bytes that are not one (the contract's `MalformedJournal`), `Some(None)`
-/// for a journal that states no fault, and the fields otherwise. Which fault
-/// it states is walked past and not read.
+/// for a journal that states no fault, and the fields otherwise.
 ///
 /// The layout is the check program's. `iwebs evm wiring-proof` checks this
 /// reading against the decoded journal every time it writes a call.
@@ -1029,12 +1095,14 @@ pub fn read_check_journal(journal: &[u8]) -> Option<Option<CheckVerdict>> {
     }
     let claim_digest = hash(&mut words)?;
     let structure_digest = hash(&mut words)?;
-    match words.next()? {
+    let kind = words.next()?;
+    let mut stage = 0;
+    match kind {
         0 => {
-            words.next()?;
+            stage = words.next()?;
         }
         1 => {
-            words.next()?;
+            stage = words.next()?;
             let length = words.next()? as usize;
             for _ in 0..length.div_ceil(4) {
                 words.next()?;
@@ -1067,6 +1135,8 @@ pub fn read_check_journal(journal: &[u8]) -> Option<Option<CheckVerdict>> {
         claim_digest,
         structure_digest,
         authorization_image_id,
+        kind: kind as u8,
+        stage,
     }))
 }
 
@@ -1089,14 +1159,16 @@ mod tests {
                 .collect()
         };
         let authorization = Some(vec![0xa5; 32]);
-        for (fault, authorization_image_id) in [
-            (PipelineFaultKind::Identity { stage: 7 }, None),
+        for (fault, authorization_image_id, kind, stage) in [
+            (PipelineFaultKind::Identity { stage: 7 }, None, 0, 7),
             (
                 PipelineFaultKind::Input {
                     stage: 300,
                     parameter: String::from("bound"),
                 },
                 authorization.clone(),
+                1,
+                300,
             ),
             (
                 PipelineFaultKind::Input {
@@ -1104,10 +1176,17 @@ mod tests {
                     parameter: String::from("activation"),
                 },
                 authorization.clone(),
+                1,
+                1,
             ),
-            (PipelineFaultKind::Layout { repeat: None }, None),
-            (PipelineFaultKind::Layout { repeat: Some(3) }, authorization),
-            (PipelineFaultKind::Result, None),
+            (PipelineFaultKind::Layout { repeat: None }, None, 2, 0),
+            (
+                PipelineFaultKind::Layout { repeat: Some(3) },
+                authorization,
+                2,
+                0,
+            ),
+            (PipelineFaultKind::Result, None, 3, 0),
         ] {
             let journal = bytes(&CheckJournal::Fault(PipelineFaultJournal {
                 claim_digest: [0x47; 32],
@@ -1121,6 +1200,8 @@ mod tests {
                     claim_digest: [0x47; 32],
                     structure_digest: [0xea; 32],
                     authorization_image_id: authorization_image_id.map(|id| [id[0]; 32]),
+                    kind,
+                    stage,
                 }))
             );
             // Cut short, or with something after it, it is no journal.
@@ -1160,6 +1241,7 @@ mod tests {
             ("submitChallenge", "5e9c0523"),
             ("submitFaultProof", "f8389708"),
             ("voidClaim", "f2c235bf"),
+            ("dismissChallenge", "e6a9b6fb"),
         ] {
             assert_eq!(hex::encode(&call_with_bytes(name, b"")[..4]), selector);
         }

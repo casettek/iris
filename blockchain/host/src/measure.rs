@@ -92,10 +92,6 @@ pub fn measure_posting(submission_path: &Path, da_dir: Option<&Path>) -> Result<
                     "kind": "checkpoints",
                     "bytes": size,
                     "checkpoint_hashes_bytes": package.hashes.len(),
-                    "checkpoint_list_bytes": package.list.len(),
-                    "input_manifests": package.input_manifests.len(),
-                    "input_manifest_bytes":
-                        package.input_manifests.iter().map(Vec::len).sum::<usize>(),
                 }),
                 BlobEntry::TraceBody { bytes: body } => serde_json::json!({
                     "kind": "trace_body",

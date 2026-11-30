@@ -12,10 +12,11 @@ use std::path::Path;
 use anyhow::{ensure, Context, Result};
 use blockchain_evm::{
     abi_encode, attestation_digest, call_with_bytes, challenge_id, challenge_token, claim_id,
-    claim_token, fault_proof_token, procedure_token, read_fault_journal, FaultVerdict,
+    claim_token, dismissal_token, fault_proof_token, procedure_token, read_fault_journal,
+    Dismissed, FaultVerdict,
 };
 use blockchain_rules::availability::{AvailabilityProof, HostAttestation, PostedBlob};
-use blockchain_rules::checks::{ChallengeSubmission, ClaimSubmission};
+use blockchain_rules::checks::{ChallengeSubmission, CheckpointHashes, ClaimSubmission};
 use procedure_definition::{
     checkpoint_opening, read_checkpoint_hashes, read_checkpoint_list, read_json, CHECKPOINTS_TXT,
     CHECKPOINT_LIST_JSON,
@@ -57,9 +58,9 @@ pub fn claim_call(submission_path: &Path) -> Result<Value> {
     Ok(call)
 }
 
-/// The call that submits a challenge of a claim. The claim's checkpoint at
+/// The call that submits a challenge of a claim. The hash the claim has at
 /// the disputed stage and the path that opens it are read from the claim's
-/// directory, where its submission is.
+/// `checkpoints.txt`, in the directory its submission is in.
 pub fn challenge_call(challenge_path: &Path, claim_submission_path: &Path) -> Result<Value> {
     let opened = OpenedChallenge::read(challenge_path, claim_submission_path)?;
     let mut call = call("submitChallenge", &abi_encode(&opened.token()?));
@@ -69,33 +70,26 @@ pub fn challenge_call(challenge_path: &Path, claim_submission_path: &Path) -> Re
     Ok(call)
 }
 
-/// A challenge with the checkpoint it disputes and the path that opens it,
-/// read from the claim's directory.
+/// A challenge with the hash the claim has at the stage it disputes and the
+/// path that opens it, read from the claim's directory.
 struct OpenedChallenge {
     claim_id: [u8; 32],
+    claim: ClaimSubmission,
     challenge: ChallengeSubmission,
-    checkpoint: procedure_definition::Checkpoint,
+    /// The claim's `checkpoints.txt`.
+    hashes_txt: Vec<u8>,
+    claimed: String,
     path: Vec<String>,
 }
 
 impl OpenedChallenge {
     fn token(&self) -> Result<blockchain_evm::Token> {
-        challenge_token(
-            &self.claim_id,
-            &self.challenge,
-            &self.checkpoint,
-            &self.path,
-        )
+        challenge_token(&self.claim_id, &self.challenge, &self.claimed, &self.path)
     }
 
     /// The id the contract gives the challenge.
     fn id(&self) -> Result<[u8; 32]> {
-        challenge_id(
-            &self.claim_id,
-            &self.challenge,
-            &self.checkpoint,
-            &self.path,
-        )
+        challenge_id(&self.claim_id, &self.challenge, &self.claimed, &self.path)
     }
 
     fn read(challenge_path: &Path, claim_submission_path: &Path) -> Result<Self> {
@@ -110,27 +104,144 @@ impl OpenedChallenge {
         let dir = claim_submission_path
             .parent()
             .context("the claim submission has no directory")?;
-        let trace = read_checkpoint_list(&dir.join(CHECKPOINT_LIST_JSON))?;
-        let hashes = read_checkpoint_hashes(&dir.join(CHECKPOINTS_TXT))?;
+        let hashes_path = dir.join(CHECKPOINTS_TXT);
+        let hashes = read_checkpoint_hashes(&hashes_path)?;
         let stage = challenge.stage as usize;
-        let checkpoint = trace
-            .checkpoints
+        let claimed = hashes
             .get(stage)
-            .with_context(|| format!("the claim has no checkpoint {stage}"))?;
-        // On chain a challenge is of the checkpoint it opens, and carries no
-        // commitment of its own to say otherwise. One that was built about
-        // another checkpoint is not the challenge these bytes would state.
-        ensure!(
-            blockchain_rules::checks::challenge_is_about(checkpoint, &challenge.challenge),
-            "the challenge is not about the claim's checkpoint {stage}"
-        );
+            .with_context(|| format!("the claim has no checkpoint {stage}"))?
+            .clone();
         Ok(Self {
             claim_id: claim_id(&claim)?,
-            checkpoint: checkpoint.clone(),
             path: checkpoint_opening(&hashes, stage)?,
+            hashes_txt: std::fs::read(&hashes_path)
+                .with_context(|| format!("failed to read {}", hashes_path.display()))?,
+            claimed,
+            claim,
             challenge,
         })
     }
+
+    /// The challenger's checkpoint of the stage.
+    fn challenged(&self) -> Result<procedure_definition::Checkpoint> {
+        self.challenge
+            .checkpoint()
+            .context("the challenge's commitment is not one stage's checkpoint")
+    }
+
+    /// The claim's hashes, held to its root.
+    fn hashes(&self) -> Result<CheckpointHashes> {
+        CheckpointHashes::open(&self.claim, &self.hashes_txt)
+            .map_err(|refusal| anyhow::anyhow!("the claim's hashes: {refusal}"))
+    }
+}
+
+/// The call that dismisses a challenge with a proof that its checkpoint is
+/// linked wrongly: `receipt_path` is the `linking_proof.bin` that `iwebs
+/// challenge answer --prove` wrote.
+///
+/// `rejection` is the contract error the proof would be refused with, by the
+/// checks `IwebsChallenge.dismiss` makes of the journal, or null. The call is
+/// written either way: whether a contract agrees is the contract's to say.
+pub fn linking_dismissal_call(
+    challenge_path: &Path,
+    claim_submission_path: &Path,
+    procedure: &blockchain_rules::registry::Procedure,
+    receipt_path: &Path,
+) -> Result<Value> {
+    let opened = OpenedChallenge::read(challenge_path, claim_submission_path)?;
+    let proof = sealed_wiring_proof(receipt_path)?;
+    // A header ends in its checkpoints root: the claim's own header up to
+    // there is what its header with one checkpoint swapped starts with.
+    let header = opened
+        .claim
+        .header(
+            &procedure.structure_digest,
+            &procedure.inputs,
+            &opened.claim.posted_run_inputs(),
+        )
+        .map_err(|rejection| {
+            anyhow::anyhow!("a contract makes no header of the claim: {rejection}")
+        })?;
+    let header = postcard::to_allocvec(&header).context("failed to encode the header")?;
+    let header_start = &header[..header.len() - 32];
+    let rejection = opened
+        .hashes()?
+        .linking_proof_dismisses(
+            &procedure.structure_digest,
+            &procedure.inputs,
+            &opened.claim,
+            opened.challenge.stage,
+            &opened.challenged()?,
+            &proof.decoded,
+        )
+        .err();
+    let id = opened.id()?;
+    let mut call = call(
+        "dismissChallenge",
+        &abi_encode(&dismissal_token(
+            &id,
+            &Dismissed::Linking {
+                journal: &proof.journal,
+                seal: &proof.seal,
+                header_start,
+            },
+        )?),
+    );
+    call["challenge"] = json!(hex0x(&id));
+    call["claim"] = json!(hex0x(&opened.claim_id));
+    call["way"] = json!("linking");
+    call["proves"] = json!(proof.decoded.fault.to_string());
+    call["rejection"] = json!(rejection.as_ref().map(|rejection| rejection.name()));
+    Ok(call)
+}
+
+/// The call that dismisses a challenge by showing the claim's own checkpoint
+/// of the stage, read with its input list from the claim's directory: the
+/// one the claim was built in.
+///
+/// `rejection` is as for [`linking_dismissal_call`], by the checks a contract
+/// makes of what is shown.
+pub fn showing_dismissal_call(
+    challenge_path: &Path,
+    claim_submission_path: &Path,
+) -> Result<Value> {
+    let opened = OpenedChallenge::read(challenge_path, claim_submission_path)?;
+    let dir = claim_submission_path
+        .parent()
+        .context("the claim submission has no directory")?;
+    let list = read_checkpoint_list(&dir.join(CHECKPOINT_LIST_JSON))?;
+    let stage = opened.challenge.stage;
+    let checkpoint = list
+        .checkpoints
+        .get(stage as usize)
+        .with_context(|| format!("the claim has no checkpoint {stage}"))?;
+    let list_path = dir
+        .join(crate::posted::stage_dir_name(&checkpoint.stage)?)
+        .join(crate::posted::INPUT_MANIFEST_JSON);
+    let input_manifest = std::fs::read(&list_path)
+        .with_context(|| format!("failed to read {}", list_path.display()))?;
+    let rejection = opened
+        .hashes()?
+        .showing_dismisses(stage, checkpoint, &input_manifest, &opened.challenged()?)
+        .err();
+    let id = opened.id()?;
+    let mut call = call(
+        "dismissChallenge",
+        &abi_encode(&dismissal_token(
+            &id,
+            &Dismissed::Showing {
+                checkpoint,
+                path: &opened.path,
+                input_manifest: &input_manifest,
+            },
+        )?),
+    );
+    call["challenge"] = json!(hex0x(&id));
+    call["claim"] = json!(hex0x(&opened.claim_id));
+    call["way"] = json!("showing");
+    call["rejection"] = json!(rejection.as_ref().map(|rejection| rejection.name()));
+    Ok(call)
 }
 
 /// The ids of Raster's proof programs, which a contract pins: the transition
@@ -182,10 +293,19 @@ pub fn sealed_wiring_proof(receipt_path: &Path) -> Result<SealedWiringProof> {
     let read = blockchain_evm::read_check_journal(&journal)
         .flatten()
         .context("the journal's bytes are not laid out as the contract reads them")?;
+    use raster_core::pipeline_structure::checks::PipelineFaultKind;
+    let (kind, stage) = match &decoded.fault {
+        PipelineFaultKind::Identity { stage } => (0, *stage),
+        PipelineFaultKind::Input { stage, .. } => (1, *stage),
+        PipelineFaultKind::Layout { .. } => (2, 0),
+        PipelineFaultKind::Result => (3, 0),
+    };
     ensure!(
         read.claim_digest == decoded.claim_digest
             && read.structure_digest == decoded.structure_digest
-            && read.authorization_image_id.map(|id| id.to_vec()) == decoded.authorization_image_id,
+            && read.authorization_image_id.map(|id| id.to_vec()) == decoded.authorization_image_id
+            && read.kind == kind
+            && read.stage == stage,
         "the contract would read other fields from the journal than it holds"
     );
     let mut seal = inner.verifier_parameters.as_bytes()[..4].to_vec();

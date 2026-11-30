@@ -33,6 +33,10 @@ struct CheckVerdict {
     /// program it was read by.
     bool authorized;
     bytes32 authorizationImageId;
+    /// Which fault: 0 a stage's program, 1 an input a stage loaded, 2 the
+    /// list of stages, 3 the result. `stage` is the stage of the first two.
+    uint8 kind;
+    uint32 stage;
 }
 
 /// Reads a `TransitionJournal` as RISC Zero wrote it. Its encoding is a run
@@ -106,8 +110,9 @@ library RasterJournal {
     /// authorization_image_id 0, or 1 and a list of 32 one-byte words
     /// ```
     ///
-    /// Which fault it states is not read: any of them voids the claim. The
-    /// whole journal is walked, so bytes that are not one are refused.
+    /// Any fault voids the claim it is of. Which one it is, and of which
+    /// stage, is read for a proof that dismisses a challenge. The whole
+    /// journal is walked, so bytes that are not one are refused.
     function readCheck(bytes memory journal) public pure returns (CheckVerdict memory verdict) {
         (uint256 variant, uint256 at) = _word(journal, 0);
         if (variant == 0) return verdict;
@@ -116,11 +121,12 @@ library RasterJournal {
         (verdict.claimDigest, at) = _byteWords(journal, at);
         (verdict.structureDigest, at) = _byteWords(journal, at);
         uint256 kind;
+        uint256 stage;
         (kind, at) = _word(journal, at);
         if (kind == 0) {
-            (, at) = _word(journal, at);
+            (stage, at) = _word(journal, at);
         } else if (kind == 1) {
-            (, at) = _word(journal, at);
+            (stage, at) = _word(journal, at);
             (, at) = _bytes(journal, at);
         } else if (kind == 2) {
             uint256 named;
@@ -130,6 +136,8 @@ library RasterJournal {
         } else if (kind != 3) {
             revert MalformedJournal();
         }
+        verdict.kind = uint8(kind);
+        verdict.stage = uint32(stage);
         uint256 authorized;
         (authorized, at) = _word(journal, at);
         if (authorized > 1) revert MalformedJournal();

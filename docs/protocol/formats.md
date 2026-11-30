@@ -25,8 +25,8 @@ stops and says which it wants, with one exception noted below.
 | Run record | `record.json` in the directory `iwebs run --record` writes | 1 | `RUN_RECORD_VERSION` | Records written before cannot be checked: the run is made and recorded again. |
 | Generation procedure | `procedure.json` in the record of a generation, and what a generation procedure's id is a hash over | 1 | `GENERATION_PROCEDURE_VERSION` | Every generation procedure has a new id. It goes up too when the logic that finds an output changes. |
 | Claim submission | `claim_submission.json`, and what `submitClaim` takes | 9 | `CLAIM_SUBMISSION_VERSION` | The contracts' decoding, and iris-backend where it reads the file. |
-| Challenge submission | `challenge_submission.json`, and what `submitChallenge` takes | 2 | `CHALLENGE_SUBMISSION_VERSION` | The contracts' decoding, and iris-backend where it reads the file. |
-| Posted blob | Every blob on the data-availability layer | 4 | `BLOB_MAGIC` | Blobs posted before cannot be read: `iris/blob/v4`. |
+| Challenge submission | `challenge_submission.json`, and what `submitChallenge` takes | 3 | `CHALLENGE_SUBMISSION_VERSION` | The contracts' decoding, and iris-backend where it reads the file. |
+| Posted blob | Every blob on the data-availability layer | 5 | `BLOB_MAGIC` | Blobs posted before cannot be read: `iris/blob/v5`. |
 
 ## Hash tags
 

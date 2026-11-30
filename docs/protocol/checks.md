@@ -259,13 +259,15 @@ checkpoint is false is disputed like any other stage.
 
 ## When a challenge arrives
 
-A challenge is about one stage. The challenger presents the claim's checkpoint
-list and the checkpoints it points at, and the contract holds each to what the
-claim committed: the list to `checkpoints_root`, a checkpoint to its place in
-the list. A challenger cannot state a program or a boundary of its own. A
-challenge of a stage's output is admitted when the program its checkpoint
-names is an approved one; a stage that names another is not a matter for a
-replay.
+A challenge is about one stage. A claim posts the hashes of its checkpoints,
+so a challenger does not see the claim's checkpoint of a stage whose hash is
+not its own. It gives its own checkpoint of the stage, with the input list
+that commits to, and the contract holds four things of it
+(`admit_challenge`): the hash it names as the claim's is the claim's at that
+stage, its own checkpoint hashes to something else, that checkpoint names an
+approved program, and the input list is the one it commits to, in the form a
+proof can be made of. Nothing says the checkpoint is the right one: the
+claim's defender refutes it, or the challenge stands.
 
 ## What voids a claim with no replay
 
@@ -357,8 +359,7 @@ Raster's challenge and defence name a pipeline commitment and a stage of it, and
 read three things of that stage: its program, its input manifest and the hash of
 its output. A checkpoint holds exactly those. So **a dispute about a checkpoint
 is a dispute about a Raster pipeline of one stage built from it**
-(`dispute_commitment`), and the contract recomputes that commitment's digest from
-the checkpoint it opened. The encoding is a plain concatenation:
+(`dispute_commitment`). The encoding is a plain concatenation:
 
 ```text
 01                      one stage
@@ -376,9 +377,9 @@ Its SHA-256 is the digest a Raster challenge or defence about that checkpoint
 names. Two rules follow:
 
 - **A challenge is about a checkpoint** when the pipeline commitment it carries is
-  that checkpoint's. Raster's own admission then applies: the output it states
-  must differ from the checkpoint's, and its trace must be committed at the
-  protocol's window.
+  that checkpoint's. The checkpoint is the challenger's own, so the output the
+  challenge states is the one it holds, and its trace must be committed at
+  the protocol's window.
 - **A proof dismisses a challenge only when it is about the same checkpoint**
   (`check_defence`, which applies `defend`, the stage defence rule kept in
   `blockchain/rules/src/checks/stage_dispute.rs`). The proven window must be
@@ -391,11 +392,20 @@ names. Two rules follow:
 `iwebs fault prove` holds its proof to the second rule and records the dispute
 digest in `fault_bundle.json`.
 
-Only a differing output is a matter for a replay (`settlement`). A replay runs
-the claimer's own program on the claimer's own inputs, so it says nothing about
-either. A claim that names another program, or that ran a stage on other
-inputs than the pipeline gives it, is not settled by a replay: Raster's checks
-say so of the claim and the structure, and a proof of them voids it.
+A fault proof answers a challenger that ran the claim's program on the
+claim's inputs. Which way a defender takes follows from the claim's own
+checkpoint and the challenger's (`dismissal`):
+
+- **The same outputs**: the claim's checkpoint is shown, with no proof
+  (`showing_dismisses`).
+- **The same program and inputs, another output**: a fault proof of the
+  challenger's trace.
+- **Another program or other inputs, and another output**: Raster's proof
+  that the challenger's checkpoint is linked wrongly
+  (`linking_proof_dismisses`). It is a proof of Raster's check program of the
+  claim's header with the challenger's checkpoint in the stage's place
+  (`swapped_root`), and it has to state a fault of that stage's program or
+  inputs and no other.
 
 ## Running the checks
 

@@ -42,6 +42,24 @@ pub(crate) enum EvmCommand {
         #[arg(long, requires = "challenge")]
         submission: Option<PathBuf>,
     },
+    /// The call that dismisses a challenge with no fault proof of its trace:
+    /// by a proof that its checkpoint is linked wrongly (`--receipt`), or by
+    /// showing the claim's own checkpoint of the stage.
+    Dismissal {
+        /// The dismissed challenge's `challenge_submission.json`.
+        #[arg(long)]
+        challenge: PathBuf,
+        /// The claim's `claim_submission.json`, in the directory the claim
+        /// was built in.
+        #[arg(long)]
+        submission: PathBuf,
+        /// The `linking_proof.bin` that `challenge answer --prove` wrote.
+        #[arg(long, requires = "specification")]
+        receipt: Option<PathBuf>,
+        /// With `--receipt`: a specification of the claim's procedure.
+        #[arg(long)]
+        specification: Option<PathBuf>,
+    },
     /// A wiring proof's journal and seal as a contract takes them, and what
     /// a contract reads from the journal.
     WiringProof {
@@ -85,6 +103,25 @@ pub(crate) fn run(command: EvmCommand) -> Result<ExitCode> {
             EvmCommand::FaultProof { receipt, .. } => {
                 evm::fault_proof_parts(&absolute(&base_dir, &receipt))?
             }
+            EvmCommand::Dismissal {
+                challenge,
+                submission,
+                receipt: Some(receipt),
+                specification: Some(specification),
+            } => evm::linking_dismissal_call(
+                &absolute(&base_dir, &challenge),
+                &absolute(&base_dir, &submission),
+                &claim_check::spec_procedure(&absolute(&base_dir, &specification), None)?,
+                &absolute(&base_dir, &receipt),
+            )?,
+            EvmCommand::Dismissal {
+                challenge,
+                submission,
+                ..
+            } => evm::showing_dismissal_call(
+                &absolute(&base_dir, &challenge),
+                &absolute(&base_dir, &submission),
+            )?,
             EvmCommand::WiringProof { receipt } => {
                 evm::wiring_proof_parts(&absolute(&base_dir, &receipt))?
             }

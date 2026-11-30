@@ -76,5 +76,12 @@ the blockchains, and what of Raster's is not:
   Raster judges how a claim's stages are wired, by its proof, and a contract makes Raster's
   header of a claim from the procedure and from what the claim posted. No change to Raster.
 
+One note is kept because it says why a claim posts so little, and what was found in
+building it:
+
+- [A claim posts only its checkpoint hashes](proposals/checkpoint-hashes-only.md):
+  a claim posts one hash for each checkpoint and neither its checkpoint list nor any input
+  list. A challenger gives its own checkpoint of a stage, and the claimer refutes it.
+
 Everything else that was a proposal is built, and is described by the pages
 above. The repository's history has the proposals themselves.

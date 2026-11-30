@@ -32,7 +32,9 @@ contract HeldChallenges is IwebsClaims {
             challengedAt: 1,
             program: program,
             inputCommitment: inputs,
-            dismissedAt: 0
+            dismissedAt: 0,
+            outputCommitment: bytes32(0),
+            swappedRoot: bytes32(0)
         });
     }
 }
@@ -77,7 +79,7 @@ contract FaultProofTest {
     }
 
     function _dismissedAt(HeldChallenges claims) private view returns (uint64 dismissedAt) {
-        (,,,,,,,, dismissedAt) = claims.challenges(ID);
+        (,,,,,,,, dismissedAt,,) = claims.challenges(ID);
     }
 
     function test_the_verifier_takes_the_proof() public view {
@@ -99,20 +101,20 @@ contract FaultProofTest {
         require(_dismissedAt(claims) == 0, "dismissed before the proof");
         claims.submitFaultProof(_proof(journal, seal));
         require(_dismissedAt(claims) == uint64(block.timestamp), "not dismissed");
-        vm.expectRevert(abi.encodeWithSelector(IwebsClaims.AlreadyDismissed.selector, ID));
+        vm.expectRevert(abi.encodeWithSelector(IwebsChallenge.AlreadyDismissed.selector, ID));
         claims.submitFaultProof(_proof(journal, seal));
     }
 
     function test_a_challenge_never_admitted_is_unknown() public {
         HeldChallenges claims = new HeldChallenges(verifier, transition, authorization);
-        vm.expectRevert(abi.encodeWithSelector(IwebsClaims.UnknownChallenge.selector, ID));
+        vm.expectRevert(abi.encodeWithSelector(IwebsChallenge.UnknownChallenge.selector, ID));
         claims.submitFaultProof(_proof(journal, seal));
     }
 
     // The cheat: a real proof that some other trace is false.
     function test_a_proof_of_another_trace_is_refused() public {
         HeldChallenges claims = _held(~trace, program, inputs);
-        vm.expectRevert(IwebsClaims.AnotherTraceCommitment.selector);
+        vm.expectRevert(IwebsChallenge.AnotherTraceCommitment.selector);
         claims.submitFaultProof(_proof(journal, seal));
         require(_dismissedAt(claims) == 0, "dismissed");
     }
@@ -121,25 +123,25 @@ contract FaultProofTest {
     // other inputs, which is true of every trace.
     function test_a_proof_over_another_program_is_refused() public {
         HeldChallenges claims = _held(trace, ~program, inputs);
-        vm.expectRevert(IwebsClaims.AnotherProgram.selector);
+        vm.expectRevert(IwebsChallenge.AnotherProgram.selector);
         claims.submitFaultProof(_proof(journal, seal));
     }
 
     function test_a_proof_over_other_inputs_is_refused() public {
         HeldChallenges claims = _held(trace, program, ~inputs);
-        vm.expectRevert(IwebsClaims.AnotherInputManifest.selector);
+        vm.expectRevert(IwebsChallenge.AnotherInputManifest.selector);
         claims.submitFaultProof(_proof(journal, seal));
     }
 
     function test_a_proof_checked_by_programs_not_pinned_is_refused() public {
         HeldChallenges claims = new HeldChallenges(verifier, ~transition, authorization);
         claims.hold(ID, trace, program, inputs);
-        vm.expectRevert(IwebsClaims.TransitionImageIdMismatch.selector);
+        vm.expectRevert(IwebsChallenge.TransitionImageIdMismatch.selector);
         claims.submitFaultProof(_proof(journal, seal));
 
         claims = new HeldChallenges(verifier, transition, ~authorization);
         claims.hold(ID, trace, program, inputs);
-        vm.expectRevert(IwebsClaims.AuthorizationImageIdMismatch.selector);
+        vm.expectRevert(IwebsChallenge.AuthorizationImageIdMismatch.selector);
         claims.submitFaultProof(_proof(journal, seal));
     }
 
@@ -150,20 +152,20 @@ contract FaultProofTest {
 
         bytes memory changed = journal;
         changed[changed.length - 1] ^= 0x01;
-        vm.expectRevert(IwebsClaims.ProofNotVerified.selector);
+        vm.expectRevert(IwebsChallenge.ProofNotVerified.selector);
         claims.submitFaultProof(_proof(changed, seal));
 
         changed = seal;
         changed[changed.length - 1] ^= 0x01;
-        vm.expectRevert(IwebsClaims.ProofNotVerified.selector);
+        vm.expectRevert(IwebsChallenge.ProofNotVerified.selector);
         claims.submitFaultProof(_proof(journal, changed));
 
         // Another verifier's selector, and no seal at all.
         changed = seal;
         changed[0] ^= 0x01;
-        vm.expectRevert(IwebsClaims.ProofNotVerified.selector);
+        vm.expectRevert(IwebsChallenge.ProofNotVerified.selector);
         claims.submitFaultProof(_proof(journal, changed));
-        vm.expectRevert(IwebsClaims.ProofNotVerified.selector);
+        vm.expectRevert(IwebsChallenge.ProofNotVerified.selector);
         claims.submitFaultProof(_proof(journal, ""));
 
         require(_dismissedAt(claims) == 0, "dismissed");

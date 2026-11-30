@@ -48,8 +48,9 @@ check=$(program pipeline_check_image_id)
 oracle=$(deploy DataRootOracle "$IWEBS_SENDER_ADDRESS")
 registry=$(deploy IwebsRegistry "$IWEBS_SENDER_ADDRESS")
 verifier=$(deploy RasterVerifier)
-# The claims contract calls these three as deployed libraries: its own code
-# is near the size a contract may be.
+# The claims contract calls these four as deployed libraries: its own code
+# is near the size a contract may be. The last holds the challenge and the
+# ways to dismiss one, and calls the first three itself.
 manifest=$(deploy InputManifest)
 journal=$(deploy RasterJournal)
 header=$(deploy RasterClaim)
@@ -60,6 +61,12 @@ header=$(deploy RasterClaim)
 link=(--libraries "src/InputManifest.sol:InputManifest:$manifest"
   --libraries "src/RasterJournal.sol:RasterJournal:$journal"
   --libraries "src/RasterClaim.sol:RasterClaim:$header")
+challenge=$(deploy IwebsChallenge)
+[ -n "$challenge" ] || {
+  echo "the challenge library did not deploy" >&2
+  exit 1
+}
+link+=(--libraries "src/IwebsChallenge.sol:IwebsChallenge:$challenge")
 claims=$(deploy IwebsClaims "$registry" "$oracle" "$IWEBS_ATTESTER_ADDRESS" \
   "$IWEBS_RETENTION_SECS" "$IWEBS_CHALLENGE_PERIOD_SECS" "$IWEBS_FAULT_PROOF_PERIOD_SECS" \
   "$verifier" "$transition" "$authorization" "$check")
@@ -72,7 +79,7 @@ claims=$(deploy IwebsClaims "$registry" "$oracle" "$IWEBS_ATTESTER_ADDRESS" \
 # name the error a refused one reverted with.
 errors=$(mktemp)
 trap 'rm -f "$errors"' EXIT
-for contract in DataRootOracle IwebsRegistry IwebsClaims RasterJournal RasterClaim InputManifest; do
+for contract in DataRootOracle IwebsRegistry IwebsClaims IwebsChallenge RasterJournal RasterClaim InputManifest; do
   foundry forge inspect "$contract" errors --json 2> /dev/null
 done > "$errors"
 

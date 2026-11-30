@@ -183,27 +183,34 @@ the final record.
 | --- | --- | --- |
 | The claim does not state what its procedure requires, or its data is not posted | The contract, when the claim arrives (`submitClaim`) | The claim is refused |
 | The claim names a run input it did not post, or other model data than the procedure's | The contract, when the claim arrives: it makes Raster's header of the claim from the procedure and from what was posted | The claim is refused |
-| The stages are wired otherwise than the pipeline: a stage ran another program, or loaded an input that is not the earlier output or the value the structure gives it, or the list of stages is not the pipeline's | Anyone, with a proof of Raster's check program (`voidClaim`) | The claim is void, in that transaction |
-| A stage's input list cannot be read, or a record is read from another check than the result stage read | Anyone, showing the checkpoint (`voidClaim`) | The claim is void, in that transaction |
-| A stage's output is not what its program gives on its inputs | A challenger, replaying that stage and posting the trace (`submitChallenge`) | The challenge stands unless the claimer answers it |
-| A challenge's trace is itself wrong | The claimer, with a Raster fault proof of one window of it (`submitFaultProof`) | The challenge is dismissed |
+| The list of stages is not the pipeline's, or the result is not the result stage's | Anyone, with a proof of Raster's check program made from the claim's header (`voidClaim`) | The claim is void, in that transaction |
+| A stage's checkpoint is not the one honest execution makes: its output is not what its program gives, it ran another program, or it loaded an input that is not the earlier output or the value the structure gives it | A challenger, giving its own checkpoint of that stage and posting the trace of its run (`submitChallenge`) | The challenge stands unless the claim's defender dismisses it |
+| A challenge's trace is itself wrong | A defender, with a Raster fault proof of one window of it (`submitFaultProof`) | The challenge is dismissed |
+| A challenge's checkpoint names another program than the stage's, or a wrong input | A defender, with a proof of Raster's check program (`dismissChallenge`) | The challenge is dismissed |
+| A challenge's checkpoint has the outputs the claim's own has | A defender, showing the claim's checkpoint (`dismissChallenge`) | The challenge is dismissed |
+| A checkpoint that was shown is linked wrongly, has an input list that cannot be read, or a record is read from another check than the result stage read | Anyone, with Raster's proof or by a contract rule (`voidClaim`) | The claim is void, in that transaction |
+
+A claim posts the hashes of its checkpoints and not the checkpoints. A
+challenger runs every stage on the inputs the pipeline gives it and compares
+hashes. Where one is not its own, it cannot see whether the claim's stage was
+linked wrongly or executed wrongly, so there is one kind of challenge: its own
+checkpoint of the stage, which the claim's defender has to refute
+([the blockchains](../blockchain/overview.md#the-ways-to-challenge-a-claim)).
 
 The fourth row covers more than a miscomputed layer. A claim whose output
 tokens are not the model's has a false output too: the check stage says so,
-and a claim that states a valid verdict lies about that stage. Both are found
-by running every stage on the inputs the pipeline gives it and replaying the
-first whose output differs
-([challenge build](../workflows/challenge-build.md)). A stage given a value
-from the wrong place (another layer's weights, another range's marks) is not
-of this row: it is a claim wired otherwise than the pipeline, which Raster's
-proof voids with nothing run.
+and a claim that states a valid verdict lies about that stage. A stage given a
+value from the wrong place (another layer's weights, another range's marks)
+is of this row too. A claimer that lied has none of the three dismissals to
+give. One that states the right output beside a wrong program or input can
+show its checkpoint, and the last row then voids the claim on it.
 
-The second and third rows need no replay and have no answer: the contract
-reads the claim's own checkpoint, its procedure and what it posted, and
-there is nothing to wait for. They are two questions of one call, with five
-recorded faults ([the blockchains](../blockchain/overview.md#what-voidclaim-checks)).
+The third row needs no challenge and has no answer: the proof reads the
+claim's header and the challenger's own checkpoints.
 
-There is one proof in all of this: Raster's fault proof, in the last row.
+There are two proofs in all of this, both Raster's: a fault proof of a trace,
+and a proof of its check program, which a challenger makes of a claim and a
+defender of a challenger's checkpoint.
 
 ### What is trusted today
 
@@ -220,5 +227,5 @@ with one or without.
 
 Nothing yet acts on a void claim or an unanswered challenge: there are no
 clocks that close a claim, no bonds, and no finality. Stages too short to
-replay cannot be disputed. These and every other gap are in
+replay cannot be challenged. These and every other gap are in
 [one list](open.md).

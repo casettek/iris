@@ -25,8 +25,24 @@ decided. The last is what Raster would have to change.
   source step, the checkpoint package check, the reading of records, and
   Raster's trace header. A receipt needs that code in a crate a guest can
   build. The source step already is one, in `source-phase`.
+- **A wrongly linked stage is not void at once.** A challenger sees a hash
+  that is not its own and not what is wrong behind it, so a stage that ran
+  another program or loaded a wrong input is challenged like one with a wrong
+  output, and the challenge stands. It is void at once only when its defender
+  shows the checkpoint. What closes a challenge nothing dismisses is the
+  first item above.
+- **A record read from another check is void only once the claim's
+  checkpoints are shown.** The rule reads the claim's last checkpoint, its
+  input list and the checkpoint its records name. A claim posts none of them
+  ([the note](../proposals/checkpoint-hashes-only.md)), and in this lie all
+  differ from a challenger's own. The forged check stage is challenged where
+  it is long enough to replay. Where it is not, as on the small test model,
+  nothing catches the lie: the blockchain tier holds the rule on checkpoints
+  read from the claimer's directory.
 - **Short stages.** A stage whose trace is shorter than a replay window
-  cannot be disputed ([the issue](../issues/short-stage-fault-window.md)).
+  cannot be challenged ([the issue](../issues/short-stage-fault-window.md)):
+  a contract refuses a trace that short. That now covers a short stage that
+  is linked wrongly as well as one executed wrongly.
   The claimer chooses the input, so it can make one occur. Three cases are
   short whatever the claimer does: the result stage, which is three steps and
   one per form; a source of a few hundred bytes; and, on small prompts, the
@@ -67,12 +83,19 @@ decided. The last is what Raster would have to change.
   output compared with the one the window ends in.
 - **Raster's defence is not taken.** A claim is Raster's now: a contract makes
   Raster's header of it, and a proof of Raster's check program voids one wired
-  wrongly ([how](../proposals/raster-claim-adapters.md)). Two things of
-  Raster's are still not used. A challenge of a stage's wiring with no proof,
-  which condemns a claim nobody defends in time, is not taken: it needs a
-  clock. And the stage challenge and its defence rule are IWEBS's copy of the
-  ones Raster had before (`blockchain/rules/src/checks/stage_dispute.rs`),
-  where Raster now wraps the fault proof in a defence proof.
+  wrongly or dismisses a challenge that is
+  ([how](../proposals/raster-claim-adapters.md)). Raster's own challenge opens
+  the claim's checkpoint, which a challenger here does not see, and its
+  defence proves the claim's stage consistent. Here the challenger gives its
+  own checkpoint and a defender proves a fault of that. And the stage
+  challenge and its defence rule are IWEBS's copy of the ones Raster had
+  before (`blockchain/rules/src/checks/stage_dispute.rs`), where Raster now
+  wraps the fault proof in a defence proof.
+- **More than one right checkpoint.** A checkpoint's hash covers its stage's
+  label, which Raster does not judge, and Raster's checks do not refuse an
+  input list that holds more than the stage takes. A challenge that gives
+  such a checkpoint is dismissed by showing the claim's own. Whether a claim
+  that states one should be refused is not looked into.
 - **The constants are run inputs.** The empty values a pipeline starts from
   (`no_source`, `empty_prompt`, `empty_sequence`, `no_claim`) are run inputs
   the import gives, and a procedure pins their commitments. Raster's advice is
@@ -103,16 +126,22 @@ decided. The last is what Raster would have to change.
   blockchain tier leaves a stage out, and Raster's proof of the layout voids
   the claim. No test adds a stage, puts two in another order, or states a
   count a stage decides at run time falsely.
-- **The claims contract is 138 bytes under the size a contract may be.** Three
-  libraries already hold what could be moved out of it.
+- **A challenger proves a fault of a shown checkpoint only at the first stage
+  it differs at.** `challenge build --shown` gives Raster's checks the
+  checkpoint shown for that stage, with its own before it. A second lie in a
+  later stage needs the same again.
+- **The cost of a challenge.** Admitting one used about 770,000 to 870,000 gas
+  on the small model's claims, most of it reading the challenger's input list
+  on chain.
 - **No fault proof of a full-size stage.** The proofs made so far are of a
   small fixture and of the small test case. How long a window of a real stage
   takes to prove is not measured.
 - **`iwebs fault prove` and the contract ask slightly different things.**
   `fault prove` holds its proof to the checkpoint of the claim bundle it is
-  given, which in a pipeline dispute is the honest claim's, while the challenge
-  on chain is of the lying claim's checkpoint. The two have the same program
-  and inputs, which is all a fault proof names, so the proof serves both.
+  given, while the challenge on chain is of the challenger's checkpoint. A
+  fault proof answers a challenger that ran the claim's program on the
+  claim's inputs, so the two have the same program and inputs, which is all a
+  fault proof names, and the proof serves both.
   `fault prove` also does not ask which authorization program the journal
   names; `iwebs evm fault-proof` and the contract do.
 - **The forged verdict is built for one inference.** `iwebs test

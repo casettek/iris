@@ -71,33 +71,30 @@ blob the submission names back from the layer and says what each holds:
 
 ```json
 {
-  "bytes": 216927,
+  "bytes": 5960,
   "blobs": [
     {
-      "height": 19220,
-      "commitment": "149f...",
-      "bytes": 216927,
+      "height": 373531,
+      "commitment": "e621...",
+      "bytes": 5960,
       "framing_bytes": 57,
       "parts": [
         {
           "kind": "run_inputs",
-          "bytes": 187,
+          "bytes": 245,
           "inferences": 1,
-          "values": 7,
-          "text_bytes": 12,
-          "marks_bytes": 27,
-          "claimed_bytes": 5,
+          "values": 18,
+          "text_bytes": 36,
+          "marks_bytes": 47,
+          "claimed_bytes": 19,
           "documents": 0,
           "document_bytes": 0,
           "other_bytes": 143
         },
         {
           "kind": "checkpoints",
-          "bytes": 216683,
-          "list_bytes": 11310,
-          "trace_bytes": 83462,
-          "input_manifests": 174,
-          "input_manifest_bytes": 121555
+          "bytes": 5658,
+          "checkpoint_hashes_bytes": 5655
         }
       ]
     }
@@ -110,18 +107,24 @@ its size as the blob encodes it, and `framing_bytes` is the rest of the blob
 (the magic, the submitter and the lengths), so a blob's parts and framing add
 up to it. A claim posts its run's inputs (`kind: "run_inputs"`, with the text,
 the token marks, the claimed ids and a source's documents each apart from the
-rest) and its checkpoints: the list, the checkpoints and every input manifest.
+rest) and the hashes of its checkpoints, one for each stage. It posts none of
+the checkpoints and none of their input lists: a challenger's own run makes
+them ([availability](../protocol/availability.md)).
 A challenge
 posts the challenger's trace of the stage (`kind: "trace_body"`).
 
-The numbers above are a one-token claim of Gemma 4 E4B: 174 checkpoints. The
-input manifests are over half of it, and the run's inputs are 187 bytes. On
-the local blockchains that claim took about 1,074,000 gas to submit, and a
-challenge of it, with a 38 KB trace posted, about 278,000. Both were measured
-before a contract made Raster's header of a claim. With the header, the small
-test model's claim of 87 checkpoints and 24 run inputs takes about 1,181,000
-gas to submit, and a relay's of 262 checkpoints and 49 run inputs about
-2,300,000.
+The numbers above are a claim of the small test model: 87 checkpoints, at 65
+bytes of hash each. With its checkpoints and input lists posted too, as they
+were before, the same claim was 114,068 bytes. A relay's claim of 262
+checkpoints is 27,815 bytes, 10,724 of them its run's inputs. A one-token
+claim of Gemma 4 E4B, 174 checkpoints, was 216,927 bytes before, and its
+hashes are 11,310.
+
+On the local blockchains the small model's claim takes about 1,211,000 gas to
+submit, and a challenge of it about 770,000 to 870,000, with 2,600 to 2,700
+bytes of call data: a contract reads the challenger's input list byte by byte
+when the challenge arrives. Before a challenge gave the challenger's own
+checkpoint, one of the E4B claim took about 278,000.
 
 ## The contracts
 
@@ -131,14 +134,15 @@ Four contracts, in [`blockchain/contracts/src`](../../blockchain/contracts/src):
 | --- | --- | --- |
 | `IwebsRegistry` | Each registered procedure, under its id | `register(bytes)`, by the owner |
 | `DataRootOracle` | Each Celestia block's data root and time, by height | `post(height, dataRoot, time)`, by the relayer |
-| `IwebsClaims` | Each accepted claim, whether a challenger showed it void, each admitted challenge, and whether a fault proof dismissed it | `submitClaim(bytes)`, `voidClaim(bytes)`, `submitChallenge(bytes)`, `submitFaultProof(bytes)` |
+| `IwebsClaims` | Each accepted claim, whether a challenger showed it void, each admitted challenge, and whether it was dismissed | `submitClaim(bytes)`, `voidClaim(bytes)`, `submitChallenge(bytes)`, `submitFaultProof(bytes)`, `dismissChallenge(bytes)` |
 | `RasterVerifier` | Nothing: RISC Zero's verifier of a Groth16 proof | `verify(seal, imageId, journalDigest)`, called by `IwebsClaims` |
 
-Three libraries are deployed beside them and linked into `IwebsClaims`, whose
+Four libraries are deployed beside them and linked into `IwebsClaims`, whose
 own code is near the size a contract may be: `RasterClaim` writes Raster's
 header, its leaves and its tree as Raster does, `RasterJournal` reads the
-journals of Raster's proof programs, and `InputManifest` reads a stage's input
-list.
+journals of Raster's proof programs, `InputManifest` reads a stage's input
+list, and `IwebsChallenge` holds the checks of a challenge and of each way to
+dismiss one, working on the claims contract's own storage.
 
 Each entry point takes one `bytes` argument, the ABI encoding of one struct
 (`IwebsTypes.sol`), and decodes it itself. IWEBS writes that encoding
@@ -171,7 +175,7 @@ rejection it is.
    give the submitted text; so is the agreement.
 4. Every blob is under a root the oracle holds, stays retrievable through the
    challenge period, carries the attester's signature, and names the claimer.
-   Together they hold the claim's checkpoint list.
+   Together they hold the claim's checkpoint hashes.
 5. The records and results the blobs' proofs state are the ones the claim
    submits. The contract keeps their digest.
 6. Raster's header of the claim is made (`RasterClaim.claimDigest`): of the
@@ -187,23 +191,47 @@ source record's digest, the forms and their result, the stated records.
 
 ### The ways to challenge a claim
 
-[How IWEBS works](../protocol/overview.md#what-catches-each-way-a-claim-can-be-wrong) has
-the table: a claim whose stages are wired otherwise than its pipeline, whose
-input list cannot be read, or whose record is read from another check is void
-on the spot (`voidClaim`), and a claim whose stage output is wrong is
-challenged with a replay (`submitChallenge`), which the claimer can answer
-with a fault proof (`submitFaultProof`). The sections below say what each
-call checks.
+A claim posts the hashes of its checkpoints. A challenger runs the pipeline
+on the claim's posted inputs and compares its own checkpoints' hashes with
+them. Where a hash is its own, the claim's checkpoint is its own. Where one is
+not, it cannot see what the claim's checkpoint says, and does not need to: it
+has the right one.
 
-A challenger of a fetched claim first holds it to the pipeline's structure
-with Raster's checks, with nothing run: `iwebs challenge build --submission
-<fetched>/claim_submission.json --specification <file>` prints what they find,
-and with `--prove-wiring` proves it and wraps the proof
-([challenge build](../workflows/challenge-build.md#from-a-posted-claim)).
+So there is one kind of challenge (`submitChallenge`). The challenger gives
+its own checkpoint of the first stage whose hash is not its own, with the
+input list that checkpoint commits to and the trace of its run of the stage.
+It proves nothing. Whoever defends the claim refutes that checkpoint, in one
+of three ways:
+
+| The challenger's checkpoint | The way | The call |
+| --- | --- | --- |
+| Its execution is wrong | A Raster fault proof of the trace | `submitFaultProof` |
+| Its program or an input is not the stage's | A proof of Raster's check program that it is linked wrongly | `dismissChallenge` |
+| It disputes nothing: the claim's own has the same outputs | The claim's checkpoint, shown | `dismissChallenge` |
+
+A challenge nothing dismisses stands. A claimer that lied about a stage has
+none of the three to give, whether it lied about the stage's program, its
+inputs or its output.
+
+A fault a challenger sees with no hidden checkpoint still voids a claim at
+once (`voidClaim`): a list of stages that is not the pipeline's, a result that
+is not the result stage's, and whatever is wrong with a checkpoint whose hash
+is the challenger's own or that a defender showed.
+
+`iwebs challenge build --submission <fetched>/claim_submission.json
+--specification <file>` does the challenger's part
+([challenge build](../workflows/challenge-build.md#from-a-posted-claim)), and
+`iwebs challenge answer --challenge <challenge_submission.json> --submission
+<claim_submission.json> --specification <file>` the defender's: it says which
+way dismisses the challenge, from the claim's own checkpoint and the
+challenger's, and with `--prove` makes the proof that the challenger's is
+linked wrongly.
 `iwebs claim audit --submission <fetched>/claim_submission.json --specification <file>`
-asks what a contract judges itself, of every checkpoint's input list and of
-every record, and with `--wiring-proof <wiring_proof.bin>` whether that proof
-is of this claim. With `--calls <file>` it writes every call a contract can
+asks what a contract judges itself, of each checkpoint's input list and of
+each record, and with `--wiring-proof <wiring_proof.bin>` whether that proof
+is of this claim. A claim posts no checkpoint, so it asks of the ones in the
+directory `--checkpoints <dir>` names that hash to the claim's: a challenger's
+own run, or what a defender showed. With `--calls <file>` it writes every call a contract can
 be asked, each with what the contract is expected to answer, and the ones
 that show a fault are the ones to send
 (`iwebs test devstack submit fault --calls <file> --call <n>`).
@@ -228,10 +256,13 @@ journal and its Groth16 seal.
 3. RISC Zero's verifier takes the seal for Raster's check program, which the
    contract pins, and this journal (`ProofNotVerified`).
 
-Which fault the proof states is not read: a stage that ran another program, a
-stage that loaded an input from somewhere other than the structure says, a
-list of stages that is not the pipeline's, or a result that is not the result
-stage's output. `RasterJournal.readCheck` walks the journal past it.
+Which fault the proof states does not matter here: a stage that ran another
+program, a stage that loaded an input from somewhere other than the structure
+says, a list of stages that is not the pipeline's, or a result that is not the
+result stage's output. A proof reads a few of the claim's checkpoints, each
+opened under its root. A challenger has those whose hashes are its own and
+one a defender showed, so the first two are proven of a checkpoint that was
+shown, and the last two from the header and the challenger's own checkpoints.
 
 **`UnreadableInputs`: an input list that cannot be read.** The caller gives the
 claim's checkpoint at a stage, opened against the claim's checkpoint root as a
@@ -287,19 +318,26 @@ those claims. No proof of a real model's claim has been made.
 ### What `submitChallenge` checks
 
 1. The claim is one the contract accepted, and its challenge period is open.
-2. The checkpoint the challenge gives is the claim's at that stage: its hash,
-   with the Merkle path given, makes the claim's checkpoint root.
-3. The stage names a program the procedure approves. A stage that does
-   not is a matter for a wiring proof, and no replay of it is admitted.
-4. The challenge disputes that checkpoint's output.
-5. The challenger's trace is in the one shape the protocol fixes for its
+2. The hash the challenge gives as the claim's at that stage is the claim's:
+   with the Merkle path given, it makes the claim's checkpoint root
+   (`NotTheCheckpoint`).
+3. The challenger's own checkpoint of the stage hashes to something else
+   (`NotDisputed`).
+4. That checkpoint names a program the procedure approves
+   (`UnapprovedProgram`). No stage runs any other, so no proof is asked of
+   anyone for such a checkpoint.
+5. The input list the challenge gives is the one that checkpoint commits to
+   (`NotTheInputManifest`), in the form a list has (`UnreadableInputList`).
+   Raster's proofs begin from reading a stage's list, so a defender is given
+   one a proof can be made of.
+6. The challenger's trace is in the one shape the protocol fixes for its
    length: Raster's own admission of a challenge
    (`raster_prover::challenge::verify_challenge`). The window is 128 items,
    or for a shorter trace the largest power of two below its length, and the
    fingerprint is packed at the bits per item that window reveals 128 bits
    with. A window the challenger chose, or another packing, is a trace no
    defender is held to answer.
-6. The trace body is posted under a root the oracle holds, stays retrievable
+7. The trace body is posted under a root the oracle holds, stays retrievable
    through the fault-proof period, carries the attester's signature, and names
    the challenger.
 
@@ -307,20 +345,21 @@ A challenge gives the header of its trace whole, and the contract makes the
 digest the posted body is found by from it. Only that header goes on chain.
 The body is on Celestia.
 
-On chain a challenge is of the checkpoint it opens. It carries no commitment
-of its own that could name another one: Raster's one-stage commitment is made
-from the checkpoint, not submitted. `iwebs evm challenge` refuses to encode a
-challenge that was built about another checkpoint, since those bytes would
-state a challenge nobody made. Whether the trace is a run of that
-checkpoint's program on its inputs is what a fault proof settles.
+The contract keeps the challenger's checkpoint's program, input commitment
+and two output commitments, and the root the claim's checkpoints would have
+with that checkpoint in the stage's place. The same path that opens the
+claim's hash gives that root.
+
+Nothing here says the challenger's checkpoint is the right one. That is what
+a dismissal answers.
 
 The same claim, or the same challenge, is refused a second time.
 
 ### What `submitFaultProof` checks
 
-A challenge says that honest execution of the disputed checkpoint's program
-on its inputs gives another output, and posts the trace of that execution. A
-Raster fault proof answers it: a window of that trace re-executed in RISC
+A challenge says that honest execution of its checkpoint's program on its
+inputs gives its output, and posts the trace of that execution. A Raster
+fault proof answers it: a window of that trace re-executed in RISC
 Zero, ending at a step the trace gets wrong. `iwebs fault prove` writes it as
 a Groth16 proof of Raster's transition program, and that proof, as it is, is
 what the contract takes. Nothing else is proven for the blockchain.
@@ -333,7 +372,7 @@ what the contract takes. Nothing else is proven for the blockchain.
    nothing the contract knows.
 4. The trace the window refutes is the one the challenge posted: its header
    digest is the one stored when the challenge was admitted.
-5. The window runs the disputed checkpoint's program, on the disputed
+5. The window runs the challenger's checkpoint's program, on that
    checkpoint's inputs. Both are stored when the challenge is admitted.
 6. The Groth16 seal verifies over the whole journal, as a proof of the
    transition program.
@@ -349,6 +388,59 @@ inputs, is true of every trace.
 The challenge is then marked dismissed, with the time. Anyone may send the
 proof: it says the same whoever holds it. No clock is read, and nothing
 follows from a dismissal yet (see [what is open](../protocol/open.md)).
+
+A fault proof answers a challenger that ran the claim's own program on the
+claim's own inputs to another output. A challenger whose checkpoint names
+another program or other inputs is answered by one of the two ways below.
+
+### What `dismissChallenge` checks
+
+The call takes a way and what shows it (`Dismissal`). The challenge is one
+the contract admitted and has not dismissed.
+
+**`Linking`: a proof of Raster's check program.** The caller gives the
+proof's journal, its Groth16 seal, and the claim's header up to its last
+field, the checkpoints root.
+
+1. The journal states a fault (`NotAFaultVerdict`), and it is of the
+   challenged stage's program or of an input that stage loaded
+   (`NotALinkingFault`). A header with one checkpoint swapped can have a
+   fault that is not of that checkpoint's making: a result that is no longer
+   the result stage's, when that is the stage swapped.
+2. The proof is of the claim's header with the challenger's checkpoint in the
+   stage's place (`AnotherClaim`). The contract kept the hash of the header's
+   start when the claim arrived, and holds the start given to it. The digest
+   the journal names is of that start and the root kept when the challenge
+   was admitted.
+3. Where the journal names the program the stage's input list was read by, it
+   is Raster's authorization program (`AuthorizationImageIdMismatch`).
+4. RISC Zero's verifier takes the seal for Raster's check program and this
+   journal (`ProofNotVerified`).
+
+Raster's check program judges the checkpoints under the root of the header it
+is given, so this is its verdict on the challenger's checkpoint, held to the
+claim's own earlier ones. It is the proof a challenger makes of a claim, with
+no change to Raster.
+
+**`Showing`: the claim's own checkpoint.** The caller gives the claim's
+checkpoint at the challenged stage, opened against the claim's checkpoint
+root (`NotTheCheckpoint`), and the bytes of the input list it commits to
+(`NotTheInputManifest`). The challenge is dismissed when that checkpoint's
+two output commitments are the challenger's (`AnotherOutput`).
+
+A hash covers a stage's label, which Raster does not judge. So a challenger
+can give the right checkpoint under another label, with an honest trace, and
+no proof refutes a right checkpoint. A showing answers it with no proof. What
+is shown is then a checkpoint anyone can open, and `voidClaim` holds it to
+every rule: a claimer that shows a checkpoint that is linked wrongly, or
+whose input list cannot be read, has its claim voided on it.
+
+**Cost.** On a claim of the small test model, dismissing a challenge on a
+linking proof used about 412,000 gas, with 2,788 bytes of call data. Finding
+the fault, proving it and wrapping the proof took 18 seconds. Dismissing one
+by showing the claim's checkpoint used about 119,000 gas, with 1,892 bytes of
+call data.
+
 
 **The journal.** A fault proof's journal is Raster's `TransitionJournal` as
 RISC Zero wrote it, and it begins with the window's opening state, whose size
@@ -380,8 +472,7 @@ reads every blob the submission names and writes a new directory:
 | File | What it is |
 | --- | --- |
 | `claim_submission.json` | The submission, as given |
-| `checkpoints.txt`, `checkpoint_list.json` | The claim's checkpoint hashes and its checkpoint list, byte for byte as posted |
-| `<stage>/input_manifest.json` | Each stage's input manifest |
+| `checkpoints.txt` | The claim's checkpoint hashes, byte for byte as posted. A claim posts none of its checkpoints or their input lists |
 | `posted_run.bin` | The inputs the claim's run was given, as it posted them |
 | `case.toml` | The case the claim posted, for the reader's specification to run |
 
@@ -394,7 +485,7 @@ files beside it.
 
 Nothing is written unless the specification describes the procedure the claim
 names, every blob was posted for the claimer, and together they hold the
-checkpoint list the claim names and the inputs of one run. The
+checkpoint hashes the claim names and the inputs of one run. The
 outputs that travel with the stand-in proof are not read: a challenger makes
 its own.
 

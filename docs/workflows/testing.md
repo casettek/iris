@@ -49,9 +49,11 @@ without it a tier rebuilds that binary for the CPU. Variables such as
 | full | Stage ladder | Each stage program a family runs compiles with and without `std`, gives the native output when run as Raster, and its authenticated trace commits and audits. Run after each family's gate, on that run's inputs. | 1, 2 |
 | release | Ignored tests | Native loaders match authenticated Raster stage binaries on multi-page weights; the real tokenizer's references hold; tiles run in the zkVM guest as they do natively; a fault proof of a small fixture is produced and verifies. | 1, 3 |
 | release | Real-model check | On an imported Gemma model: an honest claim builds with no fault, every checkpoint matches the reference in `tests/real-model/`, and one stage of each program gives the native output when run as Raster. | 1 |
-| pipeline | Contracts' own tests | The Solidity tests pass, among them a real fault proof against `submitFaultProof`, a real wiring proof against `voidClaim`, and the two faults a contract judges itself. | 3, 4 |
+| pipeline | Contracts' own tests | The Solidity tests pass, among them a real fault proof against `submitFaultProof`, a real wiring proof against `voidClaim`, the two faults a contract judges itself, and the two ways `dismissChallenge` takes. | 3, 4 |
 | pipeline | Honest claim | The contract takes it, agrees with `iwebs claim check` on changed copies of it, and refuses every on-the-spot question as `iwebs claim audit` does. | 4 |
-| pipeline | Six wired lies | A claim whose checkpoint names an unapproved program, an input that is not its producer's output, the import's or a posted value, or another layer's weights, or that leaves a stage out, is taken. Raster's checks find the fault, their proof is made and wrapped, and the contract voids the claim on it. | 2, 4 |
+| pipeline | Five linking lies | A claim whose checkpoint names an unapproved program, an input that is not its producer's output, the import's or a posted value, or another layer's weights is taken. A challenger challenges the stage with its own checkpoint, and the contract admits it. The claim's defender shows the claim's checkpoint, which has the challenger's outputs, and the contract dismisses the challenge. Raster's checks fault the checkpoint shown, their proof is made and wrapped, and the contract voids the claim on it. | 2, 4 |
+| pipeline | A stage left out | The claim is taken. Raster's checks fault its header with no checkpoint read, their proof is made and wrapped, and the contract voids the claim on it. | 2, 4 |
+| pipeline | Two false challenges | An honest claim is challenged with a wrongly linked checkpoint, and with its own checkpoint under another label. The contract admits each. The first is dismissed on Raster's proof of the linking, made by the defender, and the second by the claim's checkpoint shown. | 2, 4 |
 | pipeline | Two ruled lies | A claim with an input list nobody can read, and one that claims a part of its output as the whole and reads its record from an earlier check, are taken. An audit finds each, and the contract voids the claim when it is shown, with no proof. | 2, 4 |
 | pipeline | An output lie | A claim that states another output for a stage is taken and survives every on-the-spot question. The challenger's replay of that stage is a challenge the contract admits. | 2, 4 |
 | pipeline | Forged verdict | A claim of ids that are not the model's, with its check's record stated valid, arrives with a valid record and survives every question, and the challenger goes to replay the last check. | 2, 4 |
@@ -89,8 +91,8 @@ contract must take it and agree with IWEBS on changed copies of it, and a lie
 in its second inference must be challenged by a replay of a run rebuilt from
 what the claim posted. `--real-model <specification>` adds a claim of that
 specification's model on the `case.toml` beside it, and three lies of it.
-Another layer's weights given to one of its stages must be voided on Raster's
-proof. Another output stated for a stage, and the forged verdict, must each
+Another layer's weights given to one of its stages must be challenged, shown
+and voided on Raster's proof. Another output stated for a stage, and the forged verdict, must each
 end in a challenge the contract accepts. The specification names a verifying
 procedure kind (`verify-single`): the one at the root names a generating one,
 which makes no claim. With a short prompt on a GPU build that adds a few
@@ -195,8 +197,9 @@ Both are Python because each drives something outside this repository.
 - **Nothing here runs the backend.** Its own checks are `pnpm typecheck`,
   `pnpm test` and `pnpm validate:gpu` in `iris-backend`.
 - **No fault proof of a real dispute goes to the contracts.** The blockchain tier
-  ends each dispute at the admitted challenge. The contract's own tests take
-  one real proof, of the small fixture.
+  ends a dispute of a stage's output at the admitted challenge. The
+  contract's own tests take one real fault proof, of the small fixture. The
+  tier does take a real linking proof and a showing to the contracts.
 - **The blockchain tier runs against trusted stand-ins**: a host's signature for
   what a blob holds, and a relayer for Celestia's block roots.
 - **None of this runs automatically.** There is no CI; a tier runs when someone

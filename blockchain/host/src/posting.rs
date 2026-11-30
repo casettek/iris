@@ -537,19 +537,20 @@ impl PreparedPosting {
         })
     }
 
-    /// This posting for another claim of the same run: `hashes` and `list` in
-    /// place of the checkpoint hashes and the checkpoints, and every blob
-    /// posted for `submitter`. The new information and the input manifests
-    /// stay. It is what a claimer posts who states another output for a
-    /// checkpoint of an honest run.
-    pub fn with_checkpoints(mut self, submitter: &str, hashes: &[u8], list: &[u8]) -> Result<Self> {
+    /// This posting for another claim of the same run: the hashes of `list`
+    /// in place of the checkpoint hashes, each checkpoint a proof is given
+    /// as `list` has it, and every blob posted for `submitter`. The run's
+    /// inputs stay. It is what a claimer posts who states another checkpoint
+    /// of an honest run.
+    pub fn with_checkpoints(mut self, submitter: &str, list: &CheckpointList) -> Result<Self> {
+        let mut hashes = procedure_definition::checkpoint_hashes(list)?.join("\n");
+        hashes.push('\n');
         let mut replaced = 0;
         for blob in &mut self.blobs {
             blob.submitter = submitter.to_string();
             for entry in &mut blob.entries {
                 if let BlobEntry::Checkpoints(package) = entry {
-                    package.hashes = hashes.to_vec();
-                    package.list = list.to_vec();
+                    package.hashes = hashes.clone().into_bytes();
                     replaced += 1;
                 }
             }
@@ -558,26 +559,18 @@ impl PreparedPosting {
             replaced == 1,
             "the posting holds {replaced} checkpoint lists, and a claim posts one"
         );
-        Ok(self)
+        self.restate(list)
     }
 
-    /// The same posting with more input manifests beside the ones it holds:
-    /// those of checkpoints that commit to another input list than the
-    /// claim's own.
-    pub fn with_input_manifests(mut self, manifests: Vec<Vec<u8>>) -> Result<Self> {
-        if manifests.is_empty() {
-            return Ok(self);
+    /// Give the proof each checkpoint its outputs are of as `list` has it.
+    pub fn restate(mut self, list: &CheckpointList) -> Result<Self> {
+        for given in &mut self.outputs {
+            given.stated = list
+                .checkpoints
+                .get(given.checkpoint as usize)
+                .with_context(|| format!("the claim has no checkpoint {}", given.checkpoint))?
+                .clone();
         }
-        let package = self
-            .blobs
-            .iter_mut()
-            .flat_map(|blob| &mut blob.entries)
-            .find_map(|entry| match entry {
-                BlobEntry::Checkpoints(package) => Some(package),
-                _ => None,
-            })
-            .context("the posting holds no checkpoints")?;
-        package.input_manifests.extend(manifests);
         Ok(self)
     }
 
@@ -599,9 +592,10 @@ pub fn post_claim(
 }
 
 /// What a claim in `claim_dir` must make available, for the address
-/// `claimer`: the inputs its run was given, and its checkpoint list with
-/// every checkpoint and every input manifest. A run input is posted as its
-/// value, and anyone writes the file a stage loads from it.
+/// `claimer`: the inputs its run was given, and the hashes of its
+/// checkpoints. A run input is posted as its value, and anyone writes the
+/// file a stage loads from it. The checkpoints and their input lists are not
+/// posted: whoever runs the pipeline on those inputs makes them.
 pub fn claim_blobs(
     claim_dir: &Path,
     claimer: &str,
@@ -613,18 +607,6 @@ pub fn claim_blobs(
         .with_context(|| format!("{} has no {CHECKPOINT_LIST_JSON}", claim_dir.display()))?;
     let list: CheckpointList = serde_json::from_slice(&list_bytes)?;
 
-    let mut manifests = Vec::new();
-    let mut manifest_hashes = BTreeSet::new();
-    for checkpoint in &list.checkpoints {
-        let manifest_path = claim_dir
-            .join(&checkpoint.stage)
-            .join("input_manifest.json");
-        let manifest = fs::read(&manifest_path)
-            .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-        if manifest_hashes.insert(hex::encode(Sha256::digest(&manifest))) {
-            manifests.push(manifest);
-        }
-    }
     // The outputs the claim's records are read from: its last stage's, and
     // those of the stages that one read.
     let last = list
@@ -643,6 +625,7 @@ pub fn claim_blobs(
             };
             Ok(WitnessedOutput {
                 checkpoint: position,
+                stated: checkpoint.clone(),
                 payload: hex::encode(read("output.bin")?),
                 index: hex::encode(read("output.rindex")?),
             })
@@ -650,11 +633,7 @@ pub fn claim_blobs(
         .collect::<Result<Vec<_>>>()?;
 
     let mut entries: Vec<BlobEntry> = new_information.into_iter().collect();
-    entries.push(BlobEntry::Checkpoints(CheckpointPackage {
-        hashes,
-        list: list_bytes,
-        input_manifests: manifests,
-    }));
+    entries.push(BlobEntry::Checkpoints(CheckpointPackage { hashes }));
     Ok(PreparedPosting {
         blobs: pack(claimer, entries),
         outputs,

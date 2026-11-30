@@ -4,13 +4,21 @@
 //! These were Raster's (`raster_core::pipeline`) until Raster replaced its
 //! pipeline commitment with a header over Merkle trees and its stage defence
 //! with one that also proves the stage's place in a pinned structure. A
-//! contract here checks neither yet: `IwebsClaims` rebuilds the one-stage
-//! commitment below from the checkpoint it opened and makes the refutation
-//! checks of [`defend`] itself. So the encodings and the rule are kept here,
-//! as they were, and are IWEBS's own. Nothing in them is new.
+//! contract here checks neither yet: `IwebsChallenge` holds the checkpoint a
+//! challenge gives and makes the refutation checks of [`defend`] itself. So
+//! the encodings and the rule are kept here, as they were, and are IWEBS's
+//! own.
 //!
-//! The encoding is postcard and must not change: a contract recomputes these
-//! bytes.
+//! One thing is not as it was. A challenge's commitment was the claimer's
+//! checkpoint, and a challenge had to state another output than it held. A
+//! claim posts the hashes of its checkpoints now, so the commitment is the
+//! challenger's own checkpoint, which holds the output the challenger states.
+//! That a challenge disputes something is a contract's to say, from the hash
+//! the claim has at the stage
+//! ([`super::CheckpointHashes::admit_challenge`]).
+//!
+//! The encoding is postcard and must not change: a fault proof is held to
+//! what these bytes name.
 
 use std::collections::BTreeMap;
 
@@ -74,8 +82,9 @@ pub struct RepeatResolution {
     pub resolved_count: u32,
 }
 
-/// A challenge to one stage of a commitment: the challenger's own trace of
-/// the stage, and the output that trace ends in.
+/// A challenge to one stage: the commitment of the challenger's own
+/// checkpoint of it, the challenger's trace of the stage, and the output that
+/// trace ends in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StageChallenge {
     #[serde(with = "serde_bytes")]
@@ -282,8 +291,8 @@ pub fn defend(input: &DefenceInput) -> Result<DefenceJournal, DefenceRefusal> {
 }
 
 /// A challenge as a challenger's host admits one before posting it: it
-/// decodes, it names a stage of its commitment, and the output it states is
-/// not the one that stage's checkpoint already holds.
+/// decodes, it names a stage of its commitment, and that stage commits an
+/// output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmittedChallenge {
     /// The digest of the commitment the challenge names.
@@ -303,9 +312,8 @@ pub enum AdmissionRefusal {
     },
     /// The disputed stage commits no output.
     UnitOutputStage,
-    /// The challenger states the output the claim already holds: it disputes
-    /// nothing.
-    Undisputed,
+    /// The challenger states another output than its own checkpoint holds.
+    AnotherOutput,
 }
 
 impl core::fmt::Display for AdmissionRefusal {
@@ -324,16 +332,16 @@ impl core::fmt::Display for AdmissionRefusal {
                 )
             }
             Self::UnitOutputStage => write!(f, "the stage commits no output to dispute"),
-            Self::Undisputed => write!(
+            Self::AnotherOutput => write!(
                 f,
-                "the challenge states the output the claim holds for the stage: it disputes nothing"
+                "the challenge states another output than the checkpoint it gives holds"
             ),
         }
     }
 }
 
 /// Whether a stage challenge is one to post: it is about a stage of its
-/// commitment, and states another output than the claim's.
+/// commitment, which commits the output the challenge states.
 pub fn admit(challenge: &StageChallenge) -> Result<AdmittedChallenge, AdmissionRefusal> {
     let pipeline: PipelineCommitment =
         postcard::from_bytes(&challenge.pipeline_commitment_bytes)
@@ -348,8 +356,8 @@ pub fn admit(challenge: &StageChallenge) -> Result<AdmittedChallenge, AdmissionR
     if stage.output_payload_commitment.is_empty() {
         return Err(AdmissionRefusal::UnitOutputStage);
     }
-    if stage.output_payload_commitment == challenge.claimed_output {
-        return Err(AdmissionRefusal::Undisputed);
+    if stage.output_payload_commitment != challenge.claimed_output {
+        return Err(AdmissionRefusal::AnotherOutput);
     }
     Ok(AdmittedChallenge {
         pipeline_digest: Sha256::digest(&challenge.pipeline_commitment_bytes).into(),

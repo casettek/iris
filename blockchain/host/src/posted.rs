@@ -3,24 +3,18 @@
 //! were built in.
 //!
 //! A challenger has the procedure and the models. [`fetch_claim`] gives
-//! it the rest: the claim's checkpoint hashes, checkpoints and input
-//! manifests, and the inputs the claim's run was given, with the case they
-//! hold. A defender has its own run of the disputed stage.
+//! it the rest: the hashes of the claim's checkpoints, and the inputs the
+//! claim's run was given, with the case they hold. A defender has its own
+//! run of the disputed stage.
 //! [`fetch_challenge`] gives it the trace the challenge names.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use blockchain_rules::availability::{
-    check_holds, Blob, BlobContents, BlobEntry, CheckpointPackage, RequiredPosting,
-};
+use blockchain_rules::availability::{check_holds, Blob, BlobContents, BlobEntry, RequiredPosting};
 use blockchain_rules::checks::{ChallengeSubmission, ClaimSubmission, CLAIM_SUBMISSION_JSON};
-use procedure_definition::{
-    read_json, write_json, CheckpointList, CHECKPOINTS_TXT, CHECKPOINT_LIST_JSON,
-};
-use sha2::{Digest, Sha256};
+use procedure_definition::{read_json, write_json, CHECKPOINTS_TXT};
 
 use crate::posting::{contents_of, open_layer, trace_header_digest};
 
@@ -68,8 +62,8 @@ pub struct FetchedClaim {
     pub case_path: PathBuf,
     pub blobs: usize,
     pub bytes: u64,
+    /// How many checkpoints the claim has: one hash for each.
     pub checkpoints: usize,
-    pub input_manifests: usize,
 }
 
 /// A stage name as a directory name. The names in a posted claim are the
@@ -89,13 +83,13 @@ pub fn stage_dir_name(stage: &str) -> Result<&str> {
 /// everything a challenger needs that its procedure and its models do
 /// not fix.
 ///
-/// The directory holds the submission, the claim's `checkpoints.txt` and
-/// `checkpoint_list.json`, every stage's `input_manifest.json`, the inputs
-/// the claim's run was given (`posted_run.bin`), and `case.toml`: the prompt
-/// text, or the source's documents, that those inputs hold. The reader runs
-/// it under its own specification. Nothing is written unless the blobs are
-/// the claimer's and hold the checkpoint list the claim names and the inputs
-/// of one run.
+/// The directory holds the submission, the claim's `checkpoints.txt`, the
+/// inputs the claim's run was given (`posted_run.bin`), and `case.toml`: the
+/// prompt text, or the source's documents, that those inputs hold. The
+/// reader runs it under its own specification. A claim posts none of its
+/// checkpoints, so none is written: a run of the pipeline on those inputs
+/// makes them. Nothing is written unless the blobs are the claimer's and
+/// hold the checkpoint hashes the claim names and the inputs of one run.
 pub fn fetch_claim(options: FetchClaimOptions) -> Result<FetchedClaim> {
     let submission: ClaimSubmission = read_json(&options.submission_path)?;
     ensure!(
@@ -190,49 +184,18 @@ pub fn fetch_claim(options: FetchClaimOptions) -> Result<FetchedClaim> {
     // which was held to the reader's specification above.
     let case_path = crate::run_inputs::write_case(run, &out)?;
 
-    write_package(&out, package)?;
+    let hashes_path = out.join(CHECKPOINTS_TXT);
+    fs::write(&hashes_path, &package.hashes)
+        .with_context(|| format!("failed to write {}", hashes_path.display()))?;
     let submission_path = out.join(CLAIM_SUBMISSION_JSON);
     write_json(&submission_path, &submission)?;
-    let list: CheckpointList = serde_json::from_slice(&package.list)?;
     Ok(FetchedClaim {
         submission_path,
         case_path,
         blobs: submission.availability.len(),
         bytes: bytes_read,
-        checkpoints: list.checkpoints.len(),
-        input_manifests: package.input_manifests.len(),
+        checkpoints: submission.checkpoint_count as usize,
     })
-}
-
-/// A checkpoint package as the files of a claim's directory: the hashes, the
-/// checkpoints, and each stage's input manifest in the stage's directory.
-fn write_package(dir: &Path, package: &CheckpointPackage) -> Result<()> {
-    let write = |path: PathBuf, bytes: &[u8]| {
-        fs::write(&path, bytes).with_context(|| format!("failed to write {}", path.display()))
-    };
-    write(dir.join(CHECKPOINTS_TXT), &package.hashes)?;
-    write(dir.join(CHECKPOINT_LIST_JSON), &package.list)?;
-    let manifests: BTreeMap<String, &Vec<u8>> = package
-        .input_manifests
-        .iter()
-        .map(|manifest| (hex::encode(Sha256::digest(manifest)), manifest))
-        .collect();
-    let list: CheckpointList = serde_json::from_slice(&package.list)?;
-    for checkpoint in &list.checkpoints {
-        let manifest = manifests
-            .get(&checkpoint.input_commitment)
-            .with_context(|| {
-                format!(
-                    "the claim posted no input manifest for `{}`",
-                    checkpoint.stage
-                )
-            })?;
-        let stage_dir = dir.join(stage_dir_name(&checkpoint.stage)?);
-        fs::create_dir_all(&stage_dir)
-            .with_context(|| format!("failed to create {}", stage_dir.display()))?;
-        write(stage_dir.join("input_manifest.json"), manifest)?;
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone)]

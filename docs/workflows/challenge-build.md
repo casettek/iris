@@ -105,38 +105,89 @@ iwebs claim fetch --submission <claim_submission.json> --specification specifica
 iwebs challenge build --specification specification.toml --submission fetched/claim_submission.json
 ```
 
-`claim fetch` writes the claim's checkpoint hashes, checkpoints and input
-manifests as it posted them, the inputs its run was given (`posted_run.bin`),
-and the case they hold, as `case.toml` ([the blockchains](../blockchain/overview.md#starting-from-the-blockchains)).
+`claim fetch` writes the claim's checkpoint hashes, the inputs its run was
+given (`posted_run.bin`), and the case they hold, as `case.toml`
+([the blockchains](../blockchain/overview.md#starting-from-the-blockchains)).
+A claim posts none of its checkpoints or their input lists, so none is
+written.
 The specification is the challenger's own, and `challenge build --submission`
 reads the case from beside the submission.
-Before any stage runs, `challenge build --submission` holds the claim's
-checkpoints to the pipeline's structure with Raster's own checks, and prints
-what they find: `wiring: no fault`, or `wiring fault at checkpoint 61
-(range_p1_l2): stage 61 did not load layer from where the structure says`.
-Raster pins the one value each stage is given, so these checks find a value in
-another place with nothing run.
 
-A claim with a wiring fault is void by Raster's proof of it, and the command
-ends there: `no stage is run: the claim is void as it is wired`. With
-`--prove-wiring` the fault is proven with Raster's check program and wrapped
-as one Groth16 proof, written as `wiring_proof.bin` beside the run's manifest
-with `wiring_proof.json`, which says what it proves. That needs a prover and
-Docker. `iwebs claim audit --wiring-proof` holds the proof to the claim, and
-the claims contract voids the claim on it
-([the local blockchains](../../blockchain/devstack/README.md)). A stage's
-input list that Raster's checks cannot read ends the command the same way,
-with no proof to make: a contract voids such a claim by its own rule, which
-`iwebs claim audit` finds.
+Before any stage runs, the command holds the claim's header to the pipeline's
+structure with Raster's own checks. A list of stages that is not the
+pipeline's is a fault of the header alone: `wiring fault: ...`, and the
+command ends there with `no stage is replayed: the claim is void as it is
+wired`. With `--prove-wiring` the fault is proven with Raster's check program
+and wrapped as one Groth16 proof, written as `wiring_proof.bin` beside the
+run's manifest with `wiring_proof.json`, which says what it proves. That
+needs a prover and Docker. `iwebs claim audit --wiring-proof` holds the proof
+to the claim, and the claims contract voids the claim on it
+([the local blockchains](../../blockchain/devstack/README.md)).
 
-A claim with no wiring fault gives every stage what the pipeline gives it. The
-command runs every stage on those inputs, each of which the claim posted, the
-procedure pins or an earlier stage made. It tokenizes nothing and runs no
-native inference: the stages check the marks and the claimed ids they are
-given, and `--output-ids` is not used. It compares the run with the posted
-list hash by hash, prints `stage to replay: <stage>` for the first that
-differs, and replays that stage on the same inputs. From there the flow and
-the outputs are the ones above.
+The command then runs every stage on the inputs the pipeline gives it, each of
+which the claim posted, the procedure pins or an earlier stage made. It
+tokenizes nothing and runs no native inference: the stages check the marks
+and the claimed ids they are given, and `--output-ids` is not used. It
+compares the run with the posted hashes one by one, prints `stage to replay:
+<stage>` for the first that is not its own, and replays that stage. It reads
+none of the claim's checkpoints: where a hash is not its own, it cannot see
+whether the claim's stage was linked wrongly or executed wrongly. The
+challenge it builds is of its own checkpoint of the stage, with the input
+list its replay ran on, and `challenge post` writes that into the submission.
+From there the flow and the outputs are the ones above.
+
+When every hash is its own, the claim's checkpoints are its own too, and
+Raster's checks read them: `wiring: no fault`, or a result that is not the
+result stage's, which is proven as above.
+
+## After a defender shows a checkpoint
+
+A claim's defender can dismiss a challenge by showing the claim's own
+checkpoint of the stage, when it has the challenger's outputs
+([the blockchains](../blockchain/overview.md#what-dismisschallenge-checks)).
+The checkpoint is then one anyone can open, and a challenger gives it to
+Raster's checks:
+
+```bash
+iwebs challenge build --specification specification.toml \
+  --submission fetched/claim_submission.json --shown <dir> --prove-wiring
+```
+
+`<dir>` holds the checkpoint in a `checkpoint_list.json`, at its position, and
+its input list under the stage's name. The command runs up to the stage, holds
+the checkpoint shown to the claim's hash, and prints what Raster's checks find
+of it: `wiring fault at checkpoint 61 (range_p1_l2): stage 61 did not load
+layer from where the structure says`, and the proof. It reads the claim's
+hashes, its own checkpoints before the stage, and the one shown. An input
+list Raster's checks cannot read ends the command with no proof to make: a
+contract voids such a claim by its own rule, which `iwebs claim audit
+--checkpoints <dir>` finds.
+
+## Answering a challenge
+
+Whoever defends a claim holds its checkpoints, and from the claim's own
+checkpoint of the stage and the challenger's knows which way dismisses the
+challenge:
+
+```bash
+iwebs challenge answer --specification specification.toml \
+  --submission <claim_submission.json> --challenge <challenge_submission.json> [--prove]
+```
+
+`--submission` is the claim's own, in the directory it was built in. The
+command prints one of four answers:
+
+- `answer: showing`: the claim's checkpoint has the challenger's outputs.
+  `iwebs evm dismissal --challenge ... --submission ...` writes the call.
+- `answer: fault proof`: the challenger ran the claim's program on the claim's
+  inputs to another output. [Fault proving](fault-prove.md) makes the proof.
+- `answer: linking proof`: the challenger's checkpoint names another program
+  or a wrong input. With `--prove` the proof is made with Raster's check
+  program and wrapped, as `linking_proof.bin` in `answer` beside the
+  challenge, and `iwebs evm dismissal --receipt linking_proof.bin
+  --specification ...` writes the call. It needs a prover and Docker.
+- `answer: nothing`: the challenger's checkpoint is linked as the pipeline
+  links the stage, and the claim's own is another.
 
 See [Fault proving](fault-prove.md) for `test corrupt-challenge` and `fault prove`.
 

@@ -239,15 +239,62 @@ struct TraceHeader {
     bytes32 revealedTailRoots;
 }
 
+// A challenge of one stage of a claim. `claimed` is the hash the claim has at
+// that stage, opened with `path`. `checkpoint` is the challenger's own of the
+// stage, which a claim's defender has to refute, and `manifest` the bytes of
+// the input list it commits to.
 struct Challenge {
     bytes32 claimId;
     address challenger;
     uint32 stage;
     Checkpoint checkpoint;
+    bytes32 claimed;
     bytes32[] path;
+    bytes manifest;
     TraceHeader header;
-    bytes32 claimedOutput;
     PostedBlob[] availability;
+}
+
+// --- what a contract holds ---
+
+// A claim a contract took.
+struct Accepted {
+    bytes32 procedure;
+    address claimer;
+    uint32 checkpointCount;
+    bytes32 checkpointsRoot;
+    uint64 submittedAt;
+    // Raster's claim digest: the hash of the header made of the claim,
+    // which a wiring proof names.
+    bytes32 claimDigest;
+    // The digest of the records the claim stated.
+    bytes32 statedDigest;
+    // The Keccak-256 of that header up to its last field, the checkpoints
+    // root: what the header of the claim with one checkpoint swapped starts
+    // with too.
+    bytes32 headerStart;
+}
+
+// A challenge a contract admitted.
+struct Admitted {
+    bytes32 claimId;
+    address challenger;
+    uint32 stage;
+    bytes32 traceHeaderDigest;
+    // The hash of the output the challenger's checkpoint states.
+    bytes32 claimedOutput;
+    uint64 challengedAt;
+    // The challenger's checkpoint's program and inputs: what a fault proof
+    // of its trace has to be about.
+    bytes32 program;
+    bytes32 inputCommitment;
+    // When the challenge was dismissed, or zero.
+    uint64 dismissedAt;
+    // The challenger's checkpoint's output commitment.
+    bytes32 outputCommitment;
+    // The root of the claim's checkpoints with the challenger's in the
+    // stage's place: what a linking proof's header ends in.
+    bytes32 swappedRoot;
 }
 
 // --- a fault a challenger shows, with no replay ---
@@ -305,4 +352,34 @@ struct FaultProof {
     bytes32 challengeId;
     bytes journal;
     bytes seal;
+}
+
+// How a challenge is dismissed with no fault proof of its trace:
+// `blockchain_rules::checks::Dismissal`.
+enum DismissalWay {
+    // A proof of Raster's check program that the challenger's checkpoint ran
+    // another program than the stage's or loaded a wrong input.
+    Linking,
+    // The claim's own checkpoint of the stage, which has the challenger's
+    // outputs.
+    Showing
+}
+
+// A dismissal: which way, and what shows it. The fields a way does not use
+// are left empty and are not read.
+//
+// `Linking`: `journal` and `seal` are a proof of Raster's check program, and
+// `headerStart` the claim's header up to its checkpoints root.
+//
+// `Showing`: `checkpoint` is the claim's own at the challenged stage, opened
+// with `path`, and `manifest` the bytes of the input list it commits to.
+struct Dismissal {
+    bytes32 challengeId;
+    DismissalWay way;
+    bytes journal;
+    bytes seal;
+    bytes headerStart;
+    Checkpoint checkpoint;
+    bytes32[] path;
+    bytes manifest;
 }

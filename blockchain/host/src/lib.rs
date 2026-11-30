@@ -2,6 +2,7 @@
 //! that is settled on blockchains: build a claim and post it, fetch and audit
 //! one, build a challenge, prove a fault, and the calls to the blockchains.
 
+pub mod answer;
 pub mod audit;
 pub mod blockchain;
 pub mod challenge;

@@ -7,8 +7,10 @@ use std::path::PathBuf;
 
 use anyhow::{ensure, Context, Result};
 use blockchain_rules::checks::ClaimSubmission;
+use procedure_definition::checkpoint::checkpoint_hash;
 use procedure_definition::{
-    read_checkpoint_hashes, read_checkpoint_list, read_json, CHECKPOINTS_TXT, CHECKPOINT_LIST_JSON,
+    read_checkpoint_hashes, read_checkpoint_list, read_json, CheckpointList, CHECKPOINTS_TXT,
+    CHECKPOINT_LIST_JSON,
 };
 
 use crate::posted::{parent, stage_dir_name, INPUT_MANIFEST_JSON};
@@ -16,9 +18,15 @@ use crate::posted::{parent, stage_dir_name, INPUT_MANIFEST_JSON};
 #[derive(Debug, Clone)]
 pub struct AuditClaimOptions {
     /// The claim's `claim_submission.json`, in a directory that holds its
-    /// checkpoint list, checkpoints and input lists: the one `fetch_claim`
-    /// wrote.
+    /// `checkpoints.txt`: the one `fetch_claim` wrote, or the claim's own.
     pub submission_path: PathBuf,
+    /// A directory that holds checkpoints of the claim, each at its position
+    /// in a `checkpoint_list.json`, with their input lists. A claim posts
+    /// none, so these are a challenger's own run, where its hashes are the
+    /// claim's, or what a defender showed, or the claim's own directory.
+    /// Only the checkpoints that hash to the claim's are asked about. With
+    /// none, the submission's directory when it holds a list.
+    pub checkpoints_dir: Option<PathBuf>,
     /// A specification of the procedure the claim names.
     pub specification_path: PathBuf,
     pub pins_path: Option<PathBuf>,
@@ -45,6 +53,8 @@ pub struct AuditFault {
 #[derive(Debug, Clone)]
 pub struct ClaimAudit {
     pub checkpoints: usize,
+    /// The checkpoints whose contents were given, and hash to the claim's.
+    pub known: usize,
     /// The stages whose input list can be read.
     pub input_lists_read: usize,
     /// The records a contract takes from the check the result stage read.
@@ -64,10 +74,13 @@ pub struct ClaimAudit {
 /// How the claim's stages are wired is Raster's to judge, and its proof is
 /// what voids a claim wired wrongly: `challenge build --prove-wiring` makes
 /// one, and it is asked about here when it is given. Two things a contract
-/// judges itself, from the claim's own files: that every stage's input list
+/// judges itself, of the claim's own checkpoints: that a stage's input list
 /// can be read, and that each record is read from the check the result stage
-/// read. Nothing is run. A fault found here is shown with `voidClaim`, and
-/// the claim is void: there is no challenge to post and nothing to answer.
+/// read. A claim posts the hashes of its checkpoints and not the
+/// checkpoints, so these are asked of the ones that are given and hash to
+/// the claim's. Nothing is run. A fault found here is shown with
+/// `voidClaim`, and the claim is void: there is no challenge to post and
+/// nothing to answer.
 pub fn audit_claim(options: AuditClaimOptions) -> Result<ClaimAudit> {
     use blockchain_evm::{abi_encode, claim_id, shown_fault_token, Shown};
     use blockchain_rules::checks::CheckpointHashes;
@@ -95,27 +108,41 @@ pub fn audit_claim(options: AuditClaimOptions) -> Result<ClaimAudit> {
     )
     .map_err(|refusal| anyhow::anyhow!("{}: {refusal}", hashes_path.display()))?;
     let hashes = read_checkpoint_hashes(&hashes_path)?;
-    let list = read_checkpoint_list(&dir.join(CHECKPOINT_LIST_JSON))?;
-    ensure!(
-        list.checkpoints.len() == hashes.len(),
-        "{} lists {} checkpoints, and {CHECKPOINT_LIST_JSON} holds {}",
-        hashes_path.display(),
-        hashes.len(),
-        list.checkpoints.len()
-    );
-    let claim = claim_id(&submission)?;
-    let input_list = |stage: &str| -> Result<Vec<u8>> {
-        let path = dir.join(stage_dir_name(stage)?).join(INPUT_MANIFEST_JSON);
-        fs::read(&path).with_context(|| {
-            format!(
-                "failed to read {}: audit the directory `iwebs claim fetch` wrote",
-                path.display()
-            )
-        })
+    // The checkpoints given, when a directory holds any.
+    let known_dir = match &options.checkpoints_dir {
+        Some(given) => Some(given.as_path()),
+        None => dir.join(CHECKPOINT_LIST_JSON).is_file().then_some(dir),
     };
+    let list = match known_dir {
+        Some(known_dir) => read_checkpoint_list(&known_dir.join(CHECKPOINT_LIST_JSON))?,
+        None => CheckpointList {
+            checkpoints: Vec::new(),
+        },
+    };
+    // A checkpoint is one of the claim's when it hashes to the claim's hash
+    // at its position, and is asked about when its input list is there too.
+    let input_list = |stage: &str| -> Option<Vec<u8>> {
+        fs::read(
+            known_dir?
+                .join(stage_dir_name(stage).ok()?)
+                .join(INPUT_MANIFEST_JSON),
+        )
+        .ok()
+    };
+    let known = |index: usize| -> Option<(&procedure_definition::Checkpoint, Vec<u8>)> {
+        let checkpoint = list.checkpoints.get(index)?;
+        (checkpoint_hash(checkpoint).ok().as_ref() == hashes.get(index))
+            .then(|| input_list(&checkpoint.stage))
+            .flatten()
+            .map(|manifest| (checkpoint, manifest))
+    };
+    let claim = claim_id(&submission)?;
 
     let mut audit = ClaimAudit {
         checkpoints: hashes.len(),
+        known: (0..hashes.len())
+            .filter(|index| known(*index).is_some())
+            .count(),
         input_lists_read: 0,
         records_held: 0,
         faults: Vec::new(),
@@ -130,11 +157,13 @@ pub fn audit_claim(options: AuditClaimOptions) -> Result<ClaimAudit> {
         Err(refusal) => serde_json::json!({ "revert": refusal.name() }),
     };
 
-    // Every stage's input list can be read.
-    for (index, checkpoint) in list.checkpoints.iter().enumerate() {
+    // Every known stage's input list can be read.
+    for index in 0..hashes.len() {
+        let Some((checkpoint, manifest)) = known(index) else {
+            continue;
+        };
         let position = index as u32;
         let path = procedure_definition::checkpoint_opening(&hashes, index)?;
-        let manifest = input_list(&checkpoint.stage)?;
         let verdict = opened.check_readable(position, checkpoint, &manifest);
         let mut asked = crate::blockchain::evm::call(
             "voidClaim",
@@ -172,17 +201,15 @@ pub fn audit_claim(options: AuditClaimOptions) -> Result<ClaimAudit> {
         .iter()
         .flat_map(|blob| &blob.contents.records)
         .find(|stated| stated.checkpoints_root == submission.checkpoints_root);
-    if let (Some(stated), Some(result)) = (stated, list.checkpoints.last()) {
-        let last = list.checkpoints.len() - 1;
+    let last = hashes.len().saturating_sub(1);
+    if let (Some(stated), Some((result, manifest))) = (stated, known(last)) {
         let result_path = procedure_definition::checkpoint_opening(&hashes, last)?;
-        let manifest = input_list(&result.stage)?;
         for (input, position) in &stated.result_inputs {
-            // The records were read from the list, so the checkpoint they
-            // name is one of it.
-            let producer = list
-                .checkpoints
-                .get(*position as usize)
-                .with_context(|| format!("the claim's records name checkpoint {position}"))?;
+            // The checkpoint the records name is asked about when it is
+            // known too.
+            let Some((producer, _)) = known(*position as usize) else {
+                continue;
+            };
             let producer_path =
                 procedure_definition::checkpoint_opening(&hashes, *position as usize)?;
             let verdict = opened.check_read_check(stated, result, &manifest, input, producer);

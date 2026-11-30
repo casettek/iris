@@ -37,10 +37,10 @@ pub use procedure_definition::run_inputs::{
 };
 
 use crate::checks::{is_address, ClaimSubmission, ResultInOutput, SubmittedRecord};
-use procedure_definition::checkpoint::{checkpoint_hash, checkpoints_root, CheckpointList};
+use procedure_definition::checkpoint::{checkpoint_hash, checkpoints_root, Checkpoint};
 
 /// The first bytes of every blob IWEBS posts.
-pub const BLOB_MAGIC: &[u8] = b"iris/blob/v4\n";
+pub const BLOB_MAGIC: &[u8] = b"iris/blob/v5\n";
 /// A Celestia namespace: one version byte and 28 bytes of id.
 /// Blockchain-specific: the size is Celestia's.
 pub const NAMESPACE_BYTES: usize = 29;
@@ -76,9 +76,10 @@ pub struct BlobContents {
     /// list names it by ([`PostedRun::values`] gives their order).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_inputs: Vec<String>,
-    /// The root of each checkpoint list in the blob
-    /// ([`procedure_definition::checkpoint::checkpoints_root`]), posted with every
-    /// checkpoint it lists and every input manifest those commit to.
+    /// The root of each list of checkpoint hashes in the blob
+    /// ([`procedure_definition::checkpoint::checkpoints_root`]). The
+    /// checkpoints themselves are not posted: whoever runs the pipeline on
+    /// the claim's inputs makes them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoint_lists: Vec<String>,
     /// The digest of the header of each Raster trace commitment body in the
@@ -123,12 +124,20 @@ pub struct StatedCheck {
     pub record: SubmittedRecord,
 }
 
-/// A stage's output as a claimer gives it to its proof: not posted, since a
-/// challenger makes its own, and held by the proof to the hash the claim's
-/// checkpoint at that position commits to.
+/// A stage's checkpoint and output as a claimer gives them to its proof:
+/// neither is posted, since a challenger makes its own. The proof holds the
+/// checkpoint to the hash the claim posted for that position, and the output
+/// to the hash the checkpoint commits to.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WitnessedOutput {
+    /// The position of the checkpoint in the claim's list.
     pub checkpoint: u32,
+    /// The claim's checkpoint at that position. The stages it names as its
+    /// inputs' producers are the claimer's word: a checkpoint's hash does
+    /// not cover them, and a contract holds the ones a record is read
+    /// through to the stage's input list
+    /// ([`crate::checks::CheckpointHashes::check_read_check`]).
+    pub stated: Checkpoint,
     /// The stage's `output.bin`, in lowercase hex.
     pub payload: String,
     /// The stage's `output.rindex`, in lowercase hex.
@@ -259,24 +268,19 @@ pub fn posted_inputs_digest(commitments: &[String]) -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
-/// A claim's checkpoint list with what a challenger needs to open any
-/// checkpoint in it and rule on its inputs: the checkpoints, and every input
-/// manifest they commit to.
+/// The hashes of a claim's checkpoints, one for each stage, in order.
 ///
-/// The checkpoints fix which step each position in the list is: its stage,
-/// its program, its producers and the hash of its input manifest. A challenge
-/// is built from the claimer's checkpoint, so a challenger cannot dispute a
-/// position with an honest run of another step. The manifests say what each
-/// stage loaded: without one, a stage whose inputs are not the challenger's
-/// could be neither replayed nor held to its producers.
+/// A claim posts these and none of its checkpoints or their input lists. A
+/// challenger runs the pipeline on the claim's posted inputs, which makes
+/// every checkpoint and every input list, and compares hashes: where one is
+/// its own the claim's checkpoint is its own, and where one is not it
+/// challenges the stage with its own checkpoint
+/// ([`crate::checks::CheckpointHashes::admit_challenge`]). The hashes also
+/// give the path that opens any one of them under the claim's root.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointPackage {
     /// The claim's `checkpoints.txt`, exactly.
     pub hashes: Vec<u8>,
-    /// The claim's `checkpoint_list.json`, exactly.
-    pub list: Vec<u8>,
-    /// Each distinct `input_manifest.json` a checkpoint commits to, exactly.
-    pub input_manifests: Vec<Vec<u8>>,
 }
 
 /// Why a blob's bytes are not a blob of IWEBS's, or do not hold what they
@@ -286,16 +290,16 @@ pub enum BlobFault {
     NotABlob,
     /// The blob names no address.
     NoSubmitter,
-    /// A checkpoint package is not hashes, the checkpoints they name and
-    /// their input manifests.
+    /// A checkpoint package is not one hash a line.
     MalformedCheckpoints(String),
     /// A trace body is not a well-formed Raster trace commitment.
     MalformedTraceBody,
     /// A run input is not a value a stage can be given.
     MalformedRunInput,
-    /// An output given to read records from is not the one the claim's
-    /// checkpoint at that position commits to, or does not hold what a last
-    /// stage's output does.
+    /// A checkpoint given to read records from is not the one the claim's
+    /// hash at that position names, the output given with it is not the one
+    /// it commits to, or the last stage's output does not hold what a last
+    /// stage's does.
     NotTheOutput {
         checkpoint: u32,
     },
@@ -318,8 +322,8 @@ impl std::fmt::Display for BlobFault {
             }
             Self::NotTheOutput { checkpoint } => write!(
                 f,
-                "the output given for checkpoint {checkpoint} is not the one it commits to, or \
-                 holds no records"
+                "the checkpoint given for position {checkpoint} is not the claim's, its output is \
+                 not the one it commits to, or it holds no records"
             ),
         }
     }
@@ -393,55 +397,59 @@ impl Blob {
 }
 
 impl CheckpointPackage {
-    /// What the outputs of this list's last stage and of the checks it read
-    /// hold. Every output given is held to the hash its checkpoint commits
-    /// to, and the last stage's must be among them.
+    /// The hashes, one a line.
+    fn lines(&self) -> Result<Vec<String>, BlobFault> {
+        let hashes = std::str::from_utf8(&self.hashes).map_err(|_| {
+            BlobFault::MalformedCheckpoints(String::from("the hashes are not text"))
+        })?;
+        Ok(hashes.lines().map(String::from).collect())
+    }
+
+    /// What the outputs of this claim's last stage and of the checks it read
+    /// hold. Every checkpoint given is held to the hash at its position,
+    /// every output to the hash its checkpoint commits to, and the last
+    /// stage's must be among them.
     fn records(
         &self,
         root: &str,
         reader: &dyn OutputReader,
         outputs: &[WitnessedOutput],
     ) -> Result<StatedRecords, BlobFault> {
-        let list: CheckpointList = serde_json::from_slice(&self.list).map_err(|_| {
-            BlobFault::MalformedCheckpoints(String::from("the checkpoint list is not JSON"))
-        })?;
-        // The bytes of the output given for a position, when they are the
-        // ones its checkpoint commits to.
-        let output = |position: u32| -> Result<Option<(Vec<u8>, Vec<u8>)>, BlobFault> {
+        let lines = self.lines()?;
+        // The checkpoint and the output given for a position, when they are
+        // the ones the claim's hash there commits to.
+        let given = |position: u32| -> Result<Option<(&Checkpoint, Vec<u8>, Vec<u8>)>, BlobFault> {
             let Some(given) = outputs.iter().find(|given| given.checkpoint == position) else {
                 return Ok(None);
             };
             let fault = BlobFault::NotTheOutput {
                 checkpoint: position,
             };
-            let checkpoint = list
-                .checkpoints
-                .get(position as usize)
-                .ok_or(fault.clone())?;
-            let payload = hex::decode(&given.payload).map_err(|_| fault.clone())?;
-            let index = hex::decode(&given.index).map_err(|_| fault.clone())?;
-            if hex::encode(Sha256::digest(&payload)) != checkpoint.output_sha256 {
+            let line = lines.get(position as usize).ok_or(fault.clone())?;
+            if checkpoint_hash(&given.stated).ok().as_ref() != Some(line) {
                 return Err(fault);
             }
-            Ok(Some((payload, index)))
+            let payload = hex::decode(&given.payload).map_err(|_| fault.clone())?;
+            let index = hex::decode(&given.index).map_err(|_| fault.clone())?;
+            if hex::encode(Sha256::digest(&payload)) != given.stated.output_sha256 {
+                return Err(fault);
+            }
+            Ok(Some((&given.stated, payload, index)))
         };
-        let last = list.checkpoints.len().saturating_sub(1) as u32;
+        let last = lines.len().saturating_sub(1) as u32;
         let fault = BlobFault::NotTheOutput { checkpoint: last };
-        let last_checkpoint = list.checkpoints.last().ok_or(fault.clone())?;
-        let (payload, index) = output(last)?.ok_or(fault.clone())?;
+        let (last_checkpoint, payload, index) = given(last)?.ok_or(fault.clone())?;
         let results = reader.results(&payload, &index).ok_or(fault)?;
         let mut checks = Vec::new();
         for position in last_checkpoint.input_sources.values() {
-            let Some((payload, index)) = output(*position)? else {
+            let Some((checkpoint, payload, index)) = given(*position)? else {
                 continue;
             };
             // A producer that is no check holds no record, and states none.
             if let Some(record) = reader.check_record(&payload, &index) {
                 checks.push(StatedCheck {
                     checkpoint: *position,
-                    program: list.checkpoints[*position as usize]
-                        .program_commitment
-                        .clone(),
+                    program: checkpoint.program_commitment.clone(),
                     record,
                 });
             }
@@ -455,37 +463,11 @@ impl CheckpointPackage {
         })
     }
 
-    /// The root of the list, when the package holds every checkpoint the
-    /// list names, in order, and an input manifest for each.
+    /// The root of the hashes, when they are one 32-byte hash a line.
     pub fn check(&self) -> Result<String, BlobFault> {
-        let fault = |why: &str| BlobFault::MalformedCheckpoints(why.to_string());
-        let hashes =
-            std::str::from_utf8(&self.hashes).map_err(|_| fault("the hashes are not text"))?;
-        let lines: Vec<String> = hashes.lines().map(String::from).collect();
-        let list: CheckpointList = serde_json::from_slice(&self.list)
-            .map_err(|_| fault("the checkpoint list is not JSON"))?;
-        if lines.len() != list.checkpoints.len() {
-            return Err(fault("lists another number of checkpoints than it holds"));
-        }
-        let manifests: Vec<String> = self
-            .input_manifests
-            .iter()
-            .map(|manifest| hex::encode(Sha256::digest(manifest)))
-            .collect();
-        for (line, checkpoint) in lines.iter().zip(&list.checkpoints) {
-            let hash = checkpoint_hash(checkpoint)
-                .map_err(|_| fault("holds a checkpoint that does not encode"))?;
-            if *line != hash {
-                return Err(fault("holds a checkpoint the list does not name"));
-            }
-            if !manifests.contains(&checkpoint.input_commitment) {
-                return Err(fault(&format!(
-                    "holds no input manifest for stage `{}`",
-                    checkpoint.stage
-                )));
-            }
-        }
-        checkpoints_root(&lines).map_err(|_| fault("the hashes are not one hash per line"))
+        checkpoints_root(&self.lines()?).map_err(|_| {
+            BlobFault::MalformedCheckpoints(String::from("the hashes are not one hash per line"))
+        })
     }
 }
 
@@ -766,7 +748,7 @@ pub fn check_challenge_availability(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use procedure_definition::checkpoint::{checkpoint_hashes, Checkpoint};
+    use procedure_definition::checkpoint::{checkpoint_hashes, CheckpointList};
 
     const ALICE: &str = "0x00000000000000000000000000000000000a11ce";
 
@@ -800,19 +782,8 @@ mod tests {
     const BOB: &str = "0x0000000000000000000000000000000000000b0b";
 
     fn package() -> CheckpointPackage {
-        let manifest = b"{}".to_vec();
-        let list = CheckpointList {
-            checkpoints: vec![Checkpoint {
-                stage: String::from("source"),
-                input_commitment: hex::encode(Sha256::digest(&manifest)),
-                ..Checkpoint::default()
-            }],
-        };
-        let hashes = checkpoint_hashes(&list).unwrap().join("\n") + "\n";
         CheckpointPackage {
-            hashes: hashes.into_bytes(),
-            list: serde_json::to_vec(&list).unwrap(),
-            input_manifests: vec![manifest],
+            hashes: format!("{}\n", "5a".repeat(32)).into_bytes(),
         }
     }
 
@@ -872,14 +843,14 @@ mod tests {
             Err(BlobFault::NoSubmitter)
         );
 
-        // A package missing a manifest, or holding a checkpoint its hashes do
-        // not name, holds no checkpoint list.
-        let mut no_manifest = package.clone();
-        no_manifest.input_manifests.clear();
-        assert!(no_manifest.check().is_err());
+        // Hashes that are not one 32-byte hash a line are no checkpoint
+        // list, and other hashes are another list.
+        let mut not_hashes = package.clone();
+        not_hashes.hashes = b"not hashes\n".to_vec();
+        assert!(not_hashes.check().is_err());
         let mut other_hashes = package;
         other_hashes.hashes = format!("{}\n", "00".repeat(32)).into_bytes();
-        assert!(other_hashes.check().is_err());
+        assert_ne!(other_hashes.check().unwrap(), contents.checkpoint_lists[0]);
     }
 
     /// A run of one inference over two prompt ranges and one claimed range.
@@ -977,12 +948,11 @@ mod tests {
         let hashes = checkpoint_hashes(&list).unwrap().join("\n") + "\n";
         let package = CheckpointPackage {
             hashes: hashes.into_bytes(),
-            list: serde_json::to_vec(&list).unwrap(),
-            input_manifests: vec![manifest],
         };
         let posted = blob(vec![BlobEntry::Checkpoints(package)]);
         let given = |checkpoint: u32, bytes: &[u8]| WitnessedOutput {
             checkpoint,
+            stated: list.checkpoints[checkpoint as usize].clone(),
             payload: hex::encode(bytes),
             index: String::new(),
         };
@@ -1026,6 +996,14 @@ mod tests {
         assert!(read(&[given(1, &last_output)]).unwrap().records[0]
             .checks
             .is_empty());
+        // A checkpoint that is not the one the claim's hash names states
+        // nothing: the cheat is a made-up checkpoint with a made-up output.
+        let mut made_up = given(0, &other);
+        made_up.stated.output_sha256 = hex::encode(Sha256::digest(&other));
+        assert_eq!(
+            read(&[made_up, given(1, &last_output)]),
+            Err(BlobFault::NotTheOutput { checkpoint: 0 })
+        );
     }
 
     /// A layer where every blob was included at time 100, and a proof holds

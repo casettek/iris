@@ -70,6 +70,27 @@ pub enum ChallengeRefusal {
     },
     /// The records presented are not the ones the claim stated.
     NotTheStatedRecords,
+    /// The checkpoint a challenge gives for a stage is the one the claim
+    /// lists there: it disputes nothing.
+    NotDisputed {
+        stage: u32,
+    },
+    /// The input list a challenge gives is not in the form a list has, so
+    /// no proof could be made of the stage it states.
+    UnreadableInputList {
+        stage: u32,
+    },
+    /// A linking proof states another fault than one of the challenged
+    /// stage's program or inputs.
+    NotALinkingFault,
+    /// A linking proof is of another header than the claim's with the
+    /// challenger's checkpoint in the challenged stage's place.
+    AnotherClaim,
+    /// The claim's own checkpoint, shown, has another output than the
+    /// challenger's: the two do dispute the stage.
+    AnotherOutput {
+        stage: u32,
+    },
 }
 
 impl ChallengeRefusal {
@@ -88,6 +109,11 @@ impl ChallengeRefusal {
             Self::NotTheResultStage { .. } => "NotTheResultStage",
             Self::NoStatedCheck { .. } => "NoStatedCheck",
             Self::NotTheStatedRecords => "NotTheStatedRecords",
+            Self::NotDisputed { .. } => "NotDisputed",
+            Self::UnreadableInputList { .. } => "UnreadableInputList",
+            Self::NotALinkingFault => "NotALinkingFault",
+            Self::AnotherClaim => "AnotherClaim",
+            Self::AnotherOutput { .. } => "AnotherOutput",
         }
     }
 }
@@ -138,20 +164,73 @@ impl std::fmt::Display for ChallengeRefusal {
             Self::NotTheStatedRecords => {
                 write!(f, "the records presented are not the ones the claim stated")
             }
+            Self::NotDisputed { stage } => write!(
+                f,
+                "the checkpoint given for stage {stage} is the one the claim lists there"
+            ),
+            Self::UnreadableInputList { stage } => write!(
+                f,
+                "the input list given for stage {stage} is not in the form a list has"
+            ),
+            Self::NotALinkingFault => write!(
+                f,
+                "the proof states no fault of the challenged stage's program or inputs"
+            ),
+            Self::AnotherClaim => write!(
+                f,
+                "the proof is not of the claim's header with the challenger's checkpoint in \
+                 the stage's place"
+            ),
+            Self::AnotherOutput { stage } => write!(
+                f,
+                "the claim's checkpoint of stage {stage} has another output than the \
+                 challenger's"
+            ),
         }
     }
 }
 
-/// What a contract concludes about a challenged stage before any replay.
+/// What a contract concludes about the checkpoint a challenge gives for a
+/// stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageAdmission {
-    /// The stage names an approved program: the challenge is an ordinary
-    /// disputed one, and a defender must answer it within the fault-proof period.
+    /// The checkpoint names an approved program: the challenge is one a
+    /// defender must answer.
     Disputed { program_commitment: String },
-    /// The stage names a program outside the approved set, or none. A replay
-    /// of it disputes nothing: Raster's check program proves the claim wired
-    /// wrongly, and that proof voids it.
+    /// The checkpoint names a program outside the approved set, or none. No
+    /// stage of the procedure runs it, so the challenge is refused with no
+    /// proof asked of anyone.
     UnapprovedProgram { program_commitment: String },
+}
+
+/// How a challenge is dismissed: the three ways a contract takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dismissal {
+    /// The claim's own checkpoint has the challenger's outputs. It is shown,
+    /// with no proof: the two dispute nothing.
+    Showing,
+    /// The same program on the same inputs, and another output: a fault
+    /// proof of the challenger's trace.
+    FaultProof,
+    /// Another program or other inputs, and another output: Raster's proof
+    /// that the challenger's checkpoint is linked wrongly, when it is.
+    LinkingProof,
+}
+
+/// The way a challenge is dismissed, if it can be, from the claim's own
+/// checkpoint of the stage and the one the challenger gave.
+pub fn dismissal(claimed: &Checkpoint, challenged: &Checkpoint) -> Dismissal {
+    if claimed.output_commitment == challenged.output_commitment
+        && claimed.output_sha256 == challenged.output_sha256
+    {
+        Dismissal::Showing
+    } else if claimed.program_commitment == challenged.program_commitment
+        && claimed.input_commitment == challenged.input_commitment
+    {
+        Dismissal::FaultProof
+    } else {
+        Dismissal::LinkingProof
+    }
 }
 
 /// Why a claim is void with no replay: `IwebsClaims.ClaimFault`, one of
@@ -372,22 +451,131 @@ impl CheckpointHashes {
         Ok(input_manifest)
     }
 
-    /// What a contract reads when a stage challenge arrives: the program id
-    /// the claimer's own checkpoint names for that stage, compared with the
-    /// approved set. The challenger states no program.
-    pub fn admit_stage_challenge(
+    /// The hash the list has at `stage`.
+    pub fn listed_hash(&self, stage: u32) -> std::result::Result<&str, ChallengeRefusal> {
+        self.hashes
+            .get(stage as usize)
+            .map(String::as_str)
+            .ok_or(ChallengeRefusal::UnknownStage {
+                challenged: stage,
+                stages: self.hashes.len(),
+            })
+    }
+
+    /// What a contract reads when a challenge arrives. A challenger does not
+    /// open the claim's checkpoint of the stage, which it cannot see: it
+    /// gives its own, with the input list that one commits to. The
+    /// checkpoint is not the one the claim lists there, it names an approved
+    /// program, and its input list is one a proof can be made of.
+    ///
+    /// Nothing here says the checkpoint is the right one. Whoever defends
+    /// the claim shows that it is not: its execution by a fault proof, its
+    /// program or inputs by Raster's check program
+    /// ([`Self::linking_proof_dismisses`]), or that it disputes nothing by
+    /// showing the claim's own ([`Self::showing_dismisses`]).
+    pub fn admit_challenge(
         &self,
         pins: &ProgramPins,
-        challenged_stage: u32,
-        checkpoint: &Checkpoint,
+        stage: u32,
+        own: &Checkpoint,
+        input_manifest: &[u8],
     ) -> std::result::Result<StageAdmission, ChallengeRefusal> {
-        let checkpoint = self.opened(challenged_stage, checkpoint)?;
-        let program_commitment = checkpoint.program_commitment.clone();
-        Ok(if pins.approves(&program_commitment) {
-            StageAdmission::Disputed { program_commitment }
-        } else {
-            StageAdmission::UnapprovedProgram { program_commitment }
-        })
+        let listed = self.listed_hash(stage)?;
+        // A checkpoint that is not hashes throughout is none the list holds.
+        if checkpoint_hash(own).unwrap_or_default() == listed {
+            return Err(ChallengeRefusal::NotDisputed { stage });
+        }
+        let program_commitment = own.program_commitment.clone();
+        if !pins.approves(&program_commitment) {
+            return Ok(StageAdmission::UnapprovedProgram { program_commitment });
+        }
+        let presented = hex::encode(Sha256::digest(input_manifest));
+        if own.input_commitment != presented {
+            return Err(ChallengeRefusal::NotTheInputManifest {
+                stage,
+                committed: own.input_commitment.clone(),
+                presented,
+            });
+        }
+        if !readable_input_manifest(input_manifest) {
+            return Err(ChallengeRefusal::UnreadableInputList { stage });
+        }
+        Ok(StageAdmission::Disputed { program_commitment })
+    }
+
+    /// The root of the claim's list with the checkpoint at `stage` swapped
+    /// for `own`: what a contract makes from the path a challenge gave.
+    /// Raster's check program reads a header and judges the checkpoints
+    /// under its root, so a proof of the claim's header over this root is a
+    /// verdict on the challenger's checkpoint, held to the claim's own
+    /// earlier ones.
+    pub fn swapped_root(
+        &self,
+        stage: u32,
+        own: &Checkpoint,
+    ) -> std::result::Result<String, ChallengeRefusal> {
+        self.listed_hash(stage)?;
+        let mut hashes = self.hashes.clone();
+        hashes[stage as usize] =
+            checkpoint_hash(own).map_err(|_| ChallengeRefusal::MalformedCheckpointHashes)?;
+        checkpoints_root(&hashes).map_err(|_| ChallengeRefusal::MalformedCheckpointHashes)
+    }
+
+    /// Whether a proof of Raster's check program, already verified against
+    /// that program's id, dismisses a challenge: it states that the
+    /// challenger's checkpoint ran another program than the stage's or
+    /// loaded a wrong input, and it is of the claim's header with that
+    /// checkpoint in the stage's place.
+    ///
+    /// Any other fault is refused. A header with one checkpoint swapped can
+    /// have a fault that is not of that checkpoint's making: a result that
+    /// is no longer the result stage's, when that is the stage swapped.
+    pub fn linking_proof_dismisses(
+        &self,
+        structure_digest: &str,
+        registered: &[PinnedInput],
+        submission: &ClaimSubmission,
+        stage: u32,
+        own: &Checkpoint,
+        journal: &PipelineFaultJournal,
+    ) -> std::result::Result<(), ChallengeRefusal> {
+        use raster_core::pipeline_structure::checks::PipelineFaultKind;
+        match &journal.fault {
+            PipelineFaultKind::Identity { stage: faulted }
+            | PipelineFaultKind::Input { stage: faulted, .. }
+                if *faulted == stage => {}
+            _ => return Err(ChallengeRefusal::NotALinkingFault),
+        }
+        let mut swapped = submission.clone();
+        swapped.checkpoints_root = self.swapped_root(stage, own)?;
+        if !wiring_proof_is_of(structure_digest, registered, &swapped, journal) {
+            return Err(ChallengeRefusal::AnotherClaim);
+        }
+        Ok(())
+    }
+
+    /// Whether the claim's own checkpoint of a stage, shown with its input
+    /// list, dismisses a challenge of that stage: its outputs are the
+    /// challenger's, so the two dispute nothing.
+    ///
+    /// A hash covers a stage's label, which Raster does not judge, so a
+    /// challenger can give the right checkpoint under another label with an
+    /// honest trace, and no proof refutes a right checkpoint. A shown
+    /// checkpoint is then held to every rule a claim's checkpoints are.
+    pub fn showing_dismisses(
+        &self,
+        stage: u32,
+        shown: &Checkpoint,
+        input_manifest: &[u8],
+        own: &Checkpoint,
+    ) -> std::result::Result<(), ChallengeRefusal> {
+        self.listed(stage, shown, input_manifest)?;
+        if shown.output_commitment != own.output_commitment
+            || shown.output_sha256 != own.output_sha256
+        {
+            return Err(ChallengeRefusal::AnotherOutput { stage });
+        }
+        Ok(())
     }
 
     /// Whether a stage's input list can be read. `input_manifest` is the
@@ -456,42 +644,4 @@ pub fn first_unapproved_stage(pins: &ProgramPins, list: &CheckpointList) -> Opti
         .iter()
         .position(|checkpoint| !pins.approves(&checkpoint.program_commitment))
         .map(|index| index as u32)
-}
-
-/// Which rule settles a difference between a claimed checkpoint and the one a
-/// challenger recomputed for the same stage. Only a differing output is a
-/// matter for a replay: a replay runs the claimer's own program on the
-/// claimer's own inputs, so it says nothing about either.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Settlement {
-    /// The checkpoints are for different stages: the lists do not line up.
-    StageOrder,
-    /// The claim names another program: the approved-set comparison.
-    ProgramCheck,
-    /// The claim ran the stage on other inputs than the challenger did. The
-    /// challenger's own replay settles nothing here, since it is a run on
-    /// inputs the claimer did not use. Raster's checks say whether the
-    /// inputs are the ones the pipeline gives the stage, and a proof of them
-    /// voids a claim whose are not.
-    Inputs,
-    /// Same program and inputs, another output: a replay of the stage.
-    Replay,
-    /// Nothing differs.
-    Nothing,
-}
-
-pub fn settlement(claimed: &Checkpoint, recomputed: &Checkpoint) -> Settlement {
-    if claimed.stage != recomputed.stage {
-        Settlement::StageOrder
-    } else if claimed.program_commitment != recomputed.program_commitment {
-        Settlement::ProgramCheck
-    } else if claimed.input_commitment != recomputed.input_commitment {
-        Settlement::Inputs
-    } else if claimed.output_commitment != recomputed.output_commitment
-        || claimed.output_sha256 != recomputed.output_sha256
-    {
-        Settlement::Replay
-    } else {
-        Settlement::Nothing
-    }
 }

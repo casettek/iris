@@ -112,9 +112,9 @@ the pipeline then checks it.
   one. The challenge, its trace body posted, is admitted against that claim,
   and refused when its body is not posted, expires before the fault-proof
   window ends, or was posted for another address. Each lying claim is then
-  read back from the layer into an empty directory (`iwebs claim fetch`), and
-  its list, checkpoints and input manifests must be the posted ones byte for
-  byte. For the first of them a challenge is built from that directory alone
+  read back from the layer into an empty directory (`iwebs claim fetch`): its
+  checkpoint hashes must be the posted ones byte for byte, and no checkpoint
+  or input manifest is there. For the first of them a challenge is built from that directory alone
   (`challenge build --submission`), and must find and replay the same stage.
   A lying claim is also made of each kind no replay shows, a checkpoint that
   names an unapproved program, one whose input is not its producer's output,
