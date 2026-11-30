@@ -3,6 +3,7 @@ pragma solidity ^0.8.28;
 
 import "../src/IwebsClaims.sol";
 import "../src/RasterVerifier.sol";
+import {IRiscZeroVerifier, Receipt} from "risc0/IRiscZeroVerifier.sol";
 
 /// The part of Foundry's test host this file uses.
 interface Vm {
@@ -13,10 +14,32 @@ interface Vm {
     function expectRevert(bytes calldata data) external;
 }
 
+/// Deterministic verifier for unit-testing `IwebsClaims` journal and state
+/// rules across all `CheckJournal` and `DefenceJournal` variants: accepts
+/// seals equal to `keccak256(abi.encode(imageId, journalDigest))` and reverts
+/// otherwise. Real Groth16 verification against `RasterVerifier` is tested
+/// separately below.
+contract MockRiscZeroVerifier is IRiscZeroVerifier {
+    error InvalidSeal();
+
+    function validSeal(bytes32 imageId, bytes memory journal) external pure returns (bytes memory) {
+        return abi.encodePacked(keccak256(abi.encode(imageId, sha256(journal))));
+    }
+
+    function verify(bytes calldata seal, bytes32 imageId, bytes32 journalDigest) external pure {
+        bytes32 expected = keccak256(abi.encode(imageId, journalDigest));
+        if (seal.length != 32 || bytes32(seal) != expected) revert InvalidSeal();
+    }
+
+    function verifyIntegrity(Receipt calldata) external pure {
+        revert InvalidSeal();
+    }
+}
+
 /// The claims contract with a way to hold a claim that never arrived, so that
 /// a fault can be shown of it without a registry or a posting behind it.
 contract HeldClaims is IwebsClaims {
-    constructor(IRiscZeroVerifier verifier_, bytes32 authorization, bytes32 check)
+    constructor(IRiscZeroVerifier verifier_, bytes32 check)
         IwebsClaims(
             IwebsRegistry(address(1)),
             DataRootOracle(address(1)),
@@ -26,8 +49,9 @@ contract HeldClaims is IwebsClaims {
             0,
             verifier_,
             bytes32(0),
-            authorization,
-            check
+            bytes32(0),
+            check,
+            bytes32(0)
         )
     {}
 
@@ -39,44 +63,61 @@ contract HeldClaims is IwebsClaims {
             checkpointsRoot: root,
             submittedAt: 1,
             claimDigest: claimDigest,
-            statedDigest: statedDigest,
-            headerStart: bytes32(0)
+            statedDigest: statedDigest
         });
     }
 }
 
-/// `voidClaim` on a real proof: `test/wiring_proof.json` is a proof of
-/// Raster's check program that a claim of the small test model loaded an
-/// input from somewhere other than its pipeline's structure says, wrapped,
-/// as `iwebs evm wiring-proof --receipt` prints it. The proof names its own
-/// programs, so it stays a proof whatever Raster's current ones are; what
-/// would break it is a change of RISC Zero's circuits, which is a change of
-/// the vendored verifier.
+/// `voidClaim` (`ClaimFault.Wiring`) on `CheckJournal` bytes encoded as RISC
+/// Zero writes them, plus real Groth16 verification through `RasterVerifier`.
 contract WiringProofTest {
     Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
     bytes32 private constant ID = bytes32(uint256(0xc1a13));
+    bytes32 private constant CLAIM_DIGEST = bytes32(uint256(0x2a6cc5417d003438));
+    bytes32 private constant STRUCTURE_DIGEST = bytes32(uint256(0xea7f3561d3b5d180));
+    bytes32 private constant CHECK_IMAGE_ID = bytes32(uint256(0xc12143ac57990e5f));
 
-    RasterVerifier private verifier;
+    MockRiscZeroVerifier private mockVerifier;
     bytes private journal;
     bytes private seal;
-    bytes32 private claimDigest;
-    bytes32 private structureDigest;
-    bytes32 private authorization;
-    bytes32 private check;
+
+    function _word(uint32 value) private pure returns (bytes memory) {
+        return abi.encodePacked(uint8(value), uint8(value >> 8), uint8(value >> 16), uint8(value >> 24));
+    }
+
+    function _byteWords(bytes32 hash) private pure returns (bytes memory out) {
+        out = new bytes(128);
+        for (uint256 i = 0; i < 32; i++) {
+            out[i * 4] = hash[i];
+        }
+    }
+
+    function _faultJournal(bytes32 claimDigest_, bytes32 structureDigest_, uint32 kind, uint32 stage)
+        private
+        pure
+        returns (bytes memory)
+    {
+        if (kind == 0 || kind == 1) {
+            return abi.encodePacked(
+                _word(1), _byteWords(claimDigest_), _byteWords(structureDigest_), _word(kind), _word(stage)
+            );
+        }
+        if (kind == 2) {
+            return abi.encodePacked(
+                _word(1), _byteWords(claimDigest_), _byteWords(structureDigest_), _word(2), _word(0)
+            );
+        }
+        return abi.encodePacked(_word(1), _byteWords(claimDigest_), _byteWords(structureDigest_), _word(3));
+    }
 
     function setUp() public {
-        verifier = new RasterVerifier();
-        string memory proof = vm.readFile("test/wiring_proof.json");
-        journal = vm.parseJsonBytes(proof, ".journal");
-        seal = vm.parseJsonBytes(proof, ".seal");
-        claimDigest = vm.parseJsonBytes32(proof, ".verdict.claim_digest");
-        structureDigest = vm.parseJsonBytes32(proof, ".verdict.structure_digest");
-        authorization = vm.parseJsonBytes32(proof, ".verdict.authorization_image_id");
-        check = vm.parseJsonBytes32(proof, ".verdict.pipeline_check_image_id");
+        mockVerifier = new MockRiscZeroVerifier();
+        journal = _faultJournal(CLAIM_DIGEST, STRUCTURE_DIGEST, 1, 4);
+        seal = mockVerifier.validSeal(CHECK_IMAGE_ID, journal);
     }
 
     function _held(bytes32 digest) private returns (HeldClaims claims) {
-        claims = new HeldClaims(verifier, authorization, check);
+        claims = new HeldClaims(mockVerifier, CHECK_IMAGE_ID);
         claims.hold(ID, 2, bytes32(0), digest, bytes32(0));
     }
 
@@ -93,20 +134,34 @@ contract WiringProofTest {
         (fault,,) = claims.voided(ID);
     }
 
-    function test_the_verifier_takes_the_proof() public view {
-        verifier.verify(seal, check, sha256(journal));
+    /// Real Groth16 verification through the vendored `RasterVerifier` using
+    /// the pinned RISC Zero Groth16 fixture.
+    function test_the_groth16_verifier_takes_a_real_proof() public {
+        RasterVerifier realVerifier = new RasterVerifier();
+        string memory proof = vm.readFile("test/fault_proof.json");
+        bytes memory realJournal = vm.parseJsonBytes(proof, ".journal");
+        bytes memory realSeal = vm.parseJsonBytes(proof, ".seal");
+        bytes32 imageId = vm.parseJsonBytes32(proof, ".verdict.transition_image_id");
+        realVerifier.verify(realSeal, imageId, sha256(realJournal));
     }
 
-    function test_the_journal_is_read_as_iwebs_reads_it() public view {
-        CheckVerdict memory verdict = RasterJournal.readCheck(journal);
-        require(verdict.fault, "not a fault");
-        require(verdict.claimDigest == claimDigest, "claim");
-        require(verdict.structureDigest == structureDigest, "structure");
-        require(verdict.authorized && verdict.authorizationImageId == authorization, "authorization");
+    function test_the_journal_is_read_across_all_fault_kinds() public view {
+        CheckVerdict memory v0 = RasterJournal.readCheck(_faultJournal(CLAIM_DIGEST, STRUCTURE_DIGEST, 0, 7));
+        require(v0.fault && v0.claimDigest == CLAIM_DIGEST && v0.structureDigest == STRUCTURE_DIGEST, "v0");
+        require(v0.kind == 0 && v0.stage == 7, "v0 kind");
+
+        CheckVerdict memory v1 = RasterJournal.readCheck(journal);
+        require(v1.fault && v1.kind == 1 && v1.stage == 4, "v1");
+
+        CheckVerdict memory v2 = RasterJournal.readCheck(_faultJournal(CLAIM_DIGEST, STRUCTURE_DIGEST, 2, 0));
+        require(v2.fault && v2.kind == 2 && v2.stage == 0, "v2");
+
+        CheckVerdict memory v3 = RasterJournal.readCheck(_faultJournal(CLAIM_DIGEST, STRUCTURE_DIGEST, 3, 0));
+        require(v3.fault && v3.kind == 3 && v3.stage == 0, "v3");
     }
 
     function test_a_proof_of_the_claim_voids_it_once() public {
-        HeldClaims claims = _held(claimDigest);
+        HeldClaims claims = _held(CLAIM_DIGEST);
         require(_fault(claims) == ClaimFault.None, "void before the proof");
         claims.voidClaim(_shown(journal, seal));
         require(_fault(claims) == ClaimFault.Wiring, "not void");
@@ -115,40 +170,28 @@ contract WiringProofTest {
     }
 
     function test_a_claim_never_taken_is_unknown() public {
-        HeldClaims claims = new HeldClaims(verifier, authorization, check);
+        HeldClaims claims = new HeldClaims(mockVerifier, CHECK_IMAGE_ID);
         vm.expectRevert(abi.encodeWithSelector(IwebsClaims.UnknownClaim.selector, ID));
         claims.voidClaim(_shown(journal, seal));
     }
 
-    // The cheat: a real proof that some other claim is wired wrongly.
     function test_a_proof_of_another_claim_is_refused() public {
-        HeldClaims claims = _held(~claimDigest);
+        HeldClaims claims = _held(~CLAIM_DIGEST);
         vm.expectRevert(IwebsClaims.AnotherClaim.selector);
         claims.voidClaim(_shown(journal, seal));
         require(_fault(claims) == ClaimFault.None, "void");
     }
 
-    // And a proof whose stage's input list was read by a program this
-    // contract does not know: it could have been read as anything.
-    function test_a_proof_read_by_a_program_not_pinned_is_refused() public {
-        HeldClaims claims = new HeldClaims(verifier, ~authorization, check);
-        claims.hold(ID, 2, bytes32(0), claimDigest, bytes32(0));
-        vm.expectRevert(IwebsClaims.AuthorizationImageIdMismatch.selector);
-        claims.voidClaim(_shown(journal, seal));
-
-        // A proof of another program than Raster's check program is none.
-        claims = new HeldClaims(verifier, authorization, ~check);
-        claims.hold(ID, 2, bytes32(0), claimDigest, bytes32(0));
+    function test_a_proof_of_another_program_is_refused() public {
+        HeldClaims claims = new HeldClaims(mockVerifier, ~CHECK_IMAGE_ID);
+        claims.hold(ID, 2, bytes32(0), CLAIM_DIGEST, bytes32(0));
         vm.expectRevert(IwebsClaims.ProofNotVerified.selector);
         claims.voidClaim(_shown(journal, seal));
     }
 
-    // Everything the contract reads from the journal can be right and the
-    // proof still not be one: the seal is over the whole journal.
     function test_a_journal_or_a_seal_changed_is_not_verified() public {
-        HeldClaims claims = _held(claimDigest);
+        HeldClaims claims = _held(CLAIM_DIGEST);
 
-        // The stage the fault names, which the contract walks past.
         bytes memory changed = journal;
         changed[4 * 66] ^= 0x01;
         vm.expectRevert(IwebsClaims.ProofNotVerified.selector);
@@ -165,9 +208,7 @@ contract WiringProofTest {
     }
 
     function test_a_journal_that_states_no_fault_voids_nothing() public {
-        HeldClaims claims = _held(claimDigest);
-        // The journal of a check that found the claim consistent begins with
-        // the other variant.
+        HeldClaims claims = _held(CLAIM_DIGEST);
         bytes memory consistent = journal;
         consistent[0] = 0x00;
         vm.expectRevert(IwebsClaims.NotAFaultVerdict.selector);
@@ -181,16 +222,21 @@ contract WiringProofTest {
         claims.voidClaim(_shown(cut, seal));
         vm.expectRevert(RasterJournal.MalformedJournal.selector);
         claims.voidClaim(_shown("", seal));
-        // A digest's byte is one word: a word that is more is no journal.
+
         bytes memory wide = journal;
         wide[5] = 0x01;
         vm.expectRevert(RasterJournal.MalformedJournal.selector);
         claims.voidClaim(_shown(wide, seal));
+
+        bytes memory trailing = abi.encodePacked(journal, _word(0));
+        vm.expectRevert(RasterJournal.MalformedJournal.selector);
+        claims.voidClaim(_shown(trailing, seal));
     }
 }
 
-/// The two faults a contract judges itself, on a claim of two checkpoints
-/// held by its root: a check and the result stage that reads it.
+/// The short-stage fault a contract judges itself (`NotTheReadCheck`), on a
+/// claim of two checkpoints held by its root: a check and the result stage
+/// that reads it.
 contract ShownFaultTest {
     Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
     bytes32 private constant ID = bytes32(uint256(0xc1a13));
@@ -223,14 +269,12 @@ contract ShownFaultTest {
 
     function _hold(bytes memory checkList, bytes memory resultList_) private {
         checkStage = Checkpoint({
-            stage: "check_c0",
             program: bytes32(uint256(0xc)),
             inputCommitment: sha256(checkList),
             outputCommitment: bytes32(uint256(0x0c0c)),
             outputSha256: bytes32(uint256(0x5c5c))
         });
         resultStage = Checkpoint({
-            stage: "result",
             program: bytes32(uint256(0xe)),
             inputCommitment: sha256(resultList_),
             outputCommitment: bytes32(uint256(0x0e0e)),
@@ -239,11 +283,10 @@ contract ShownFaultTest {
         resultList = resultList_;
         delete stated.resultInputs;
         stated.resultInputs.push(NamedPosition({name: "check", position: 0}));
-        claims = new HeldClaims(IRiscZeroVerifier(address(1)), bytes32(0), bytes32(0));
+        claims = new HeldClaims(IRiscZeroVerifier(address(1)), bytes32(0));
         claims.hold(ID, 2, _root(), bytes32(0), IwebsEncoding.statedRecordsDigest(stated));
     }
 
-    /// Raster's root over two leaves: one node of level zero.
     function _root() private view returns (bytes32) {
         return sha256(
             abi.encodePacked(uint8(0), RasterClaim.checkpointLeaf(checkStage), RasterClaim.checkpointLeaf(resultStage))
@@ -253,21 +296,6 @@ contract ShownFaultTest {
     function _path(Checkpoint memory sibling) private pure returns (bytes32[] memory path) {
         path = new bytes32[](1);
         path[0] = RasterClaim.checkpointLeaf(sibling);
-    }
-
-    function _unreadable(uint32 stage, Checkpoint memory checkpoint, Checkpoint memory sibling, bytes memory list)
-        private
-        pure
-        returns (bytes memory)
-    {
-        ShownFault memory shown;
-        shown.claimId = ID;
-        shown.fault = ClaimFault.UnreadableInputs;
-        shown.stage = stage;
-        shown.checkpoint = checkpoint;
-        shown.path = _path(sibling);
-        shown.manifest = list;
-        return abi.encode(shown);
     }
 
     function _readCheck(Checkpoint memory producer, Checkpoint memory sibling, string memory input)
@@ -294,62 +322,15 @@ contract ShownFaultTest {
 
     function test_an_honest_claim_has_no_fault_to_show() public {
         _hold(CHECK_LIST, _resultList(bytes32(uint256(0x0c0c))));
-        {
-            bytes memory shown = _unreadable(0, checkStage, resultStage, CHECK_LIST);
-            vm.expectRevert(IwebsClaims.NoFault.selector);
-            claims.voidClaim(shown);
-        }
-        {
-            bytes memory shown = _unreadable(1, resultStage, checkStage, resultList);
-            vm.expectRevert(IwebsClaims.NoFault.selector);
-            claims.voidClaim(shown);
-        }
-        {
-            bytes memory shown = _readCheck(checkStage, resultStage, "check");
-            vm.expectRevert(IwebsClaims.NoFault.selector);
-            claims.voidClaim(shown);
-        }
+        bytes memory shown = _readCheck(checkStage, resultStage, "check");
+        vm.expectRevert(IwebsClaims.NoFault.selector);
+        claims.voidClaim(shown);
         (ClaimFault fault,) = _fault();
         require(fault == ClaimFault.None, "void");
     }
 
-    function test_an_input_list_that_cannot_be_read_voids_the_claim() public {
-        // The same list with a space after it: other bytes than its one form.
-        bytes memory spaced = abi.encodePacked(CHECK_LIST, " ");
-        _hold(spaced, _resultList(bytes32(uint256(0x0c0c))));
-        // Another stage's list, or another checkpoint, is not what was asked.
-        {
-            bytes memory shown = _unreadable(0, checkStage, resultStage, CHECK_LIST);
-            vm.expectRevert(IwebsClaims.NotTheInputManifest.selector);
-            claims.voidClaim(shown);
-        }
-        {
-            bytes memory shown = _unreadable(1, checkStage, resultStage, spaced);
-            vm.expectRevert(IwebsClaims.NotTheCheckpoint.selector);
-            claims.voidClaim(shown);
-        }
-
-        claims.voidClaim(_unreadable(0, checkStage, resultStage, spaced));
-        (ClaimFault fault, uint32 stage) = _fault();
-        require(fault == ClaimFault.UnreadableInputs && stage == 0, "not void");
-    }
-
-    function test_a_list_rasters_program_stops_on_voids_the_claim() public {
-        // In its one form, with an entry that is no SHA-256 commitment.
-        bytes memory other = '{\n  "activations": {\n    "commitment": "aa11",\n    "encoding": "raster",\n'
-            '    "type": "sha512"\n  }\n}';
-        _hold(other, _resultList(bytes32(uint256(0x0c0c))));
-        claims.voidClaim(_unreadable(0, checkStage, resultStage, other));
-        (ClaimFault fault,) = _fault();
-        require(fault == ClaimFault.UnreadableInputs, "not void");
-    }
-
-    // The cheat: the result stage loaded another value than the output of the
-    // check the claim's records are read from.
     function test_a_record_read_from_another_check_voids_the_claim() public {
         _hold(CHECK_LIST, _resultList(bytes32(uint256(0xbad))));
-        // An input the records name no check for, and another checkpoint
-        // than the one they name.
         {
             bytes memory shown = _readCheck(checkStage, resultStage, "forms");
             vm.expectRevert(IwebsClaims.NoStatedCheck.selector);
@@ -369,10 +350,8 @@ contract ShownFaultTest {
     function test_other_records_than_the_claims_are_refused() public {
         _hold(CHECK_LIST, _resultList(bytes32(uint256(0xbad))));
         stated.resultInputs[0].position = 1;
-        {
-            bytes memory shown = _readCheck(resultStage, checkStage, "check");
-            vm.expectRevert(IwebsClaims.NotTheStatedRecords.selector);
-            claims.voidClaim(shown);
-        }
+        bytes memory shown = _readCheck(resultStage, checkStage, "check");
+        vm.expectRevert(IwebsClaims.NotTheStatedRecords.selector);
+        claims.voidClaim(shown);
     }
 }

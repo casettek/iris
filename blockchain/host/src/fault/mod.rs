@@ -238,15 +238,7 @@ pub fn prove(args: ProveArgs) -> Result<()> {
         "challenge does not match original claimer checkpoint"
     );
     let disputed = commitment(&disputed_path)?;
-    // The challenge as Raster states it, about the claimer's checkpoint: the
-    // disputed trace commitment, and the output the challenger's run ended in.
     let claimed_checkpoint = &claim_list.checkpoints[index];
-    let challenge = blockchain_rules::checks::stage_challenge(
-        claimed_checkpoint,
-        disputed.header(),
-        &baseline.output_sha256,
-    )
-    .context("the claimer's checkpoint names no program, so no proof can be held to it")?;
     let original = commitment(&reference(&challenge_path, &bundle.raster_commit_path))?;
     ensure!(
         disputed.len() == original.len() && disputed.window_size() == original.window_size(),
@@ -376,7 +368,7 @@ pub fn prove(args: ProveArgs) -> Result<()> {
         let journal: TransitionJournal = serde_json::from_value(report["final_journal"].clone())?;
         defends(
             claimed_checkpoint,
-            &challenge,
+            &disputed,
             &journal,
             &journal.transition_image_id,
         )?;
@@ -416,7 +408,7 @@ pub fn prove(args: ProveArgs) -> Result<()> {
     verify_refuted_commitment(&journal.refuted_trace_commitment, &disputed)?;
     defends(
         claimed_checkpoint,
-        &challenge,
+        &disputed,
         &journal,
         &raster_prover::pipeline_check::transition_guest_image_id(),
     )?;
@@ -441,7 +433,7 @@ pub fn prove(args: ProveArgs) -> Result<()> {
         &output.join("fault_bundle.json"),
         &json!({"version":1,"outcome":"proved","verified":true,
         "stage":bundle.stage,"commitment_sha256":file_sha256(&disputed_path)?,
-        "dispute_commitment_sha256":blockchain_rules::checks::dispute_digest(claimed_checkpoint).map(hex::encode),
+        "checkpoint_hash":procedure_definition::checkpoint::checkpoint_hash(claimed_checkpoint).ok(),
         "proof_path":proof_path,"proof_sha256":file_sha256(&proof_path)?,"proof_bytes":fs::metadata(&proof_path)?.len(),"proof_seal_bytes":receipt.seal_size()}),
     )?;
     Ok(())
@@ -487,21 +479,32 @@ fn validate_estimate_report(report: &serde_json::Value, disputed: &CommitmentFil
 }
 
 /// A proof that knocks down the challenger's trace counts only when it is
-/// about the claimer's checkpoint: its program, on its inputs. This is
-/// Raster's own defence rule, applied to the checkpoint.
+/// about the claimer's checkpoint: its program, its canonical input manifest,
+/// and the challenger's trace header.
 fn defends(
     checkpoint: &procedure_definition::Checkpoint,
-    challenge: &blockchain_rules::checks::stage_dispute::StageChallenge,
+    disputed: &CommitmentFile,
     journal: &TransitionJournal,
     transition_image_id: &[u8],
 ) -> Result<()> {
-    blockchain_rules::checks::check_defence(checkpoint, challenge, journal, transition_image_id)
-        .map(|_| ())
-        .map_err(|rejection| {
-            anyhow::anyhow!(
-                "the proof does not dismiss the challenge to the claimer's checkpoint: {rejection}"
-            )
-        })
+    ensure!(
+        matches!(journal.current_state, TransitionState::Finished),
+        "the transition journal has not reached a fault verdict"
+    );
+    ensure!(
+        journal.transition_image_id == transition_image_id,
+        "the proof was produced by another transition guest"
+    );
+    ensure!(
+        hex::encode(&journal.program_commitment) == checkpoint.program_commitment,
+        "the proof is of another program than the claimer's checkpoint"
+    );
+    ensure!(
+        hex::encode(&journal.input_manifest_commitment) == checkpoint.input_commitment,
+        "the proof is of another input manifest than the claimer's checkpoint"
+    );
+    verify_refuted_commitment(&journal.refuted_trace_commitment, disputed)?;
+    Ok(())
 }
 
 // The transition guest binds to Raster's canonical header digest, not the

@@ -8,10 +8,8 @@ use crate::*;
 pub(crate) enum SubmitWhat {
     Claim,
     Challenge,
-    FaultProof,
-    /// A dismissal by a linking proof (`--receipt`), or by showing the
-    /// claim's own checkpoint.
-    Dismissal,
+    /// A wrapped `pipeline_defence` proof (`defendChallenge`).
+    Defence,
     Fault,
 }
 
@@ -171,18 +169,12 @@ pub(crate) fn run(command: DevstackCommand) -> Result<ExitCode> {
                         &need(&challenge, "--challenge")?,
                         before,
                     )?,
-                    SubmitWhat::FaultProof => devstack::submit::fault_proof(
+                    SubmitWhat::Defence => devstack::submit::defence(
                         &node,
+                        &need(&specification, "--specification")?,
                         &need(&submission, "--submission")?,
                         &need(&challenge, "--challenge")?,
                         &need(&receipt, "--receipt")?,
-                    )?,
-                    SubmitWhat::Dismissal => devstack::submit::dismissal(
-                        &node,
-                        specification.as_ref().map(&at).as_deref(),
-                        &need(&submission, "--submission")?,
-                        &need(&challenge, "--challenge")?,
-                        receipt.as_ref().map(&at).as_deref(),
                     )?,
                     SubmitWhat::Fault => devstack::submit::fault(
                         &node,

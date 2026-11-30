@@ -1,24 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-/// What a Raster fault proof says, read from its journal: the journal of
-/// Raster's transition program (`raster_core::transition::TransitionJournal`).
-struct FaultVerdict {
-    /// The window's last item diverged from the trace commitment it names.
-    /// The fields below are read only then.
-    bool finished;
-    /// The transition program the window's earlier steps were checked by.
-    bytes32 transitionImageId;
-    /// The program the window's input manifest was checked by.
-    bytes32 authorizationImageId;
-    /// The inputs the window ran on.
-    bytes32 inputManifest;
-    /// The program the window ran.
-    bytes32 program;
-    /// The digest of the trace commitment header the window refutes.
-    bytes32 refutedTrace;
-}
-
 /// What a proof of Raster's check program says, read from its journal
 /// (`raster_core::pipeline_structure::challenge::CheckJournal`).
 struct CheckVerdict {
@@ -29,90 +11,61 @@ struct CheckVerdict {
     bytes32 claimDigest;
     /// The structure the claim was held to: the one its header names.
     bytes32 structureDigest;
-    /// Whether a stage's input list was read to find the fault, and the
-    /// program it was read by.
-    bool authorized;
-    bytes32 authorizationImageId;
-    /// Which fault: 0 a stage's program, 1 an input a stage loaded, 2 the
-    /// list of stages, 3 the result. `stage` is the stage of the first two.
+    /// Which fault: 0 a stage's program, 1 a stage's canonical input
+    /// manifest, 2 the list of stages, 3 the result. `stage` is the stage of
+    /// the first two.
     uint8 kind;
     uint32 stage;
 }
 
-/// Reads a `TransitionJournal` as RISC Zero wrote it. Its encoding is a run
-/// of little-endian 32-bit words, in field order:
+/// What a proof of Raster's defence program says, read from its journal
+/// (`raster_core::pipeline_structure::challenge::DefenceJournal`).
+struct DefenceVerdict {
+    bytes32 challengeDigest;
+    bytes32 claimDigest;
+    bytes32 structureDigest;
+    /// `Scope::Pipeline` when true, `Scope::Stage(stage)` when false.
+    bool isPipeline;
+    uint32 stage;
+    /// `DefenceReason`: 0 `Consistent`, 1 `Refuted`, 2 `Mislabelled`.
+    uint8 reason;
+    bool hasTrace;
+    bytes32 traceCommitment;
+    bool hasAttestedOutput;
+    bytes32 attestedOutput;
+    bytes32 consistencyImageId;
+    bool authorized;
+    bytes32 authorizationImageId;
+    bool hasTransition;
+    bytes32 transitionImageId;
+}
+
+/// Reads Raster's `CheckJournal` and `DefenceJournal` as RISC Zero wrote them.
+///
+/// The encoding is a run of little-endian 32-bit words, in field order:
 ///
 /// ```text
-/// u64, usize        two words, low first
-/// bytes             the length in one word, then the bytes, padded to a word
-/// a list            the count in one word, then each item
-/// an enum           the variant in one word, then what it holds
+/// [u8; 32]           32 words, one byte each
+/// Vec<u8>            1 word length, then length words of one byte each
+/// Option<T>          0 for None, or 1 followed by T
+/// enum               variant in one word, then its fields
 /// ```
 ///
-/// The journal begins with the window's opening state, whose size depends on
-/// where the window opens, so the fields a contract wants are found by
-/// walking it:
-///
-/// ```text
-/// init_state
-///   init_frontier            u64 position, bytes leaf, list of bytes ommers
-///   init_storage_frontier    the same
-///   init_storage_root        bytes
-///   init_storage_index_root  bytes
-///   fingerprint              usize bits per item, list of u64, usize length
-/// current_state              2 is `Finished`, and holds nothing
-/// transition_image_id        bytes
-/// authorization_image_id     bytes
-/// input_manifest_commitment  bytes
-/// program_commitment         bytes
-/// refuted_trace_commitment   bytes
-/// ```
-///
-/// What follows is not read. The layout is the transition program's, so it
-/// changes only with that program's id, which a contract pins.
-///
-/// Deployed by itself and linked into the claims contract, which is near the
-/// size a contract may be.
+/// Deployed by itself and linked into the claims contract.
 library RasterJournal {
     error MalformedJournal();
 
-    uint256 private constant FINISHED = 2;
-
-    function read(bytes memory journal) public pure returns (FaultVerdict memory verdict) {
-        uint256 at = _frontier(journal, 0);
-        at = _frontier(journal, at);
-        (, at) = _bytes(journal, at);
-        (, at) = _bytes(journal, at);
-        uint256 count;
-        (count, at) = _word(journal, at + 8);
-        uint256 state;
-        (state, at) = _word(journal, at + 8 * count + 8);
-        if (state != FINISHED) return verdict;
-        verdict.finished = true;
-        (verdict.transitionImageId, at) = _hash(journal, at);
-        (verdict.authorizationImageId, at) = _hash(journal, at);
-        (verdict.inputManifest, at) = _hash(journal, at);
-        (verdict.program, at) = _hash(journal, at);
-        (verdict.refutedTrace, at) = _hash(journal, at);
-    }
-
-    /// Reads a `CheckJournal`. Its encoding is the same run of words:
+    /// Reads a `CheckJournal`:
     ///
     /// ```text
-    /// the journal            0 is `Consistent`, 1 is `Fault`
-    /// claim_digest           32 words, one byte each
-    /// structure_digest       32 words, one byte each
-    /// fault                  the kind in one word, then what it holds:
-    ///                          0, a stage: one word
-    ///                          1, a stage and an input: one word, then bytes
-    ///                          2, a count, when it names one: one word, or two
-    ///                          3, the result: nothing
-    /// authorization_image_id 0, or 1 and a list of 32 one-byte words
+    /// variant            0 is `Consistent`, 1 is `Fault`
+    /// claim_digest       32 byte-words
+    /// structure_digest   32 byte-words
+    /// fault              0 (Identity) + stage word
+    ///                    1 (Input)    + stage word
+    ///                    2 (Layout)   + Option<u32>
+    ///                    3 (Result)
     /// ```
-    ///
-    /// Any fault voids the claim it is of. Which one it is, and of which
-    /// stage, is read for a proof that dismisses a challenge. The whole
-    /// journal is walked, so bytes that are not one are refused.
     function readCheck(bytes memory journal) public pure returns (CheckVerdict memory verdict) {
         (uint256 variant, uint256 at) = _word(journal, 0);
         if (variant == 0) return verdict;
@@ -123,11 +76,8 @@ library RasterJournal {
         uint256 kind;
         uint256 stage;
         (kind, at) = _word(journal, at);
-        if (kind == 0) {
+        if (kind == 0 || kind == 1) {
             (stage, at) = _word(journal, at);
-        } else if (kind == 1) {
-            (stage, at) = _word(journal, at);
-            (, at) = _bytes(journal, at);
         } else if (kind == 2) {
             uint256 named;
             (named, at) = _word(journal, at);
@@ -138,17 +88,73 @@ library RasterJournal {
         }
         verdict.kind = uint8(kind);
         verdict.stage = uint32(stage);
-        uint256 authorized;
-        (authorized, at) = _word(journal, at);
-        if (authorized > 1) revert MalformedJournal();
-        if (authorized == 1) {
-            uint256 length;
-            (length, at) = _word(journal, at);
-            if (length != 32) revert MalformedJournal();
-            verdict.authorized = true;
-            (verdict.authorizationImageId, at) = _byteWords(journal, at);
-        }
         if (at != journal.length) revert MalformedJournal();
+    }
+
+    /// Reads a `DefenceJournal`:
+    ///
+    /// ```text
+    /// challenge_digest         32 byte-words
+    /// claim_digest             32 byte-words
+    /// structure_digest         32 byte-words
+    /// scope                    0 + stage word (`Stage`) | 1 (`Pipeline`)
+    /// reason                   0 (`Consistent`) | 1 (`Refuted`) | 2 (`Mislabelled`)
+    /// trace_commitment         Option<Vec<u8>> (32 bytes when Some)
+    /// attested_output          Option<Vec<u8>> (32 bytes when Some)
+    /// consistency_image_id     Vec<u8> (32 bytes)
+    /// authorization_image_id   Option<Vec<u8>> (32 bytes when Some)
+    /// transition_image_id      Option<Vec<u8>> (32 bytes when Some)
+    /// ```
+    function readDefence(bytes memory journal) public pure returns (DefenceVerdict memory verdict) {
+        uint256 at = 0;
+        (verdict.challengeDigest, at) = _byteWords(journal, at);
+        (verdict.claimDigest, at) = _byteWords(journal, at);
+        (verdict.structureDigest, at) = _byteWords(journal, at);
+
+        uint256 scope;
+        (scope, at) = _word(journal, at);
+        if (scope == 0) {
+            uint256 stage;
+            (stage, at) = _word(journal, at);
+            verdict.stage = uint32(stage);
+        } else if (scope == 1) {
+            verdict.isPipeline = true;
+        } else {
+            revert MalformedJournal();
+        }
+
+        uint256 reason;
+        (reason, at) = _word(journal, at);
+        if (reason > 2) revert MalformedJournal();
+        verdict.reason = uint8(reason);
+
+        (verdict.hasTrace, verdict.traceCommitment, at) = _optByteVec32(journal, at);
+        (verdict.hasAttestedOutput, verdict.attestedOutput, at) = _optByteVec32(journal, at);
+        (verdict.consistencyImageId, at) = _byteVec32(journal, at);
+        (verdict.authorized, verdict.authorizationImageId, at) = _optByteVec32(journal, at);
+        (verdict.hasTransition, verdict.transitionImageId, at) = _optByteVec32(journal, at);
+
+        if (at != journal.length) revert MalformedJournal();
+    }
+
+    function _optByteVec32(bytes memory journal, uint256 at)
+        private
+        pure
+        returns (bool present, bytes32 value, uint256 next)
+    {
+        uint256 tag;
+        (tag, next) = _word(journal, at);
+        if (tag == 0) return (false, bytes32(0), next);
+        if (tag != 1) revert MalformedJournal();
+        (value, next) = _byteVec32(journal, next);
+        return (true, value, next);
+    }
+
+    function _byteVec32(bytes memory journal, uint256 at) private pure returns (bytes32 value, uint256 next) {
+        uint256 length;
+        (length, next) = _word(journal, at);
+        if (length != 32) revert MalformedJournal();
+        return _byteWords(journal, next);
     }
 
     /// A 32-byte hash written as 32 words of one byte each.
@@ -164,39 +170,11 @@ library RasterJournal {
         value = bytes32(packed);
     }
 
-    function _frontier(bytes memory journal, uint256 at) private pure returns (uint256) {
-        (, at) = _bytes(journal, at + 8);
-        uint256 count;
-        (count, at) = _word(journal, at);
-        for (uint256 i = 0; i < count; i++) {
-            (, at) = _bytes(journal, at);
-        }
-        return at;
-    }
-
     /// One word, and where the next begins.
     function _word(bytes memory journal, uint256 at) private pure returns (uint256 value, uint256 next) {
         next = at + 4;
         if (next > journal.length) revert MalformedJournal();
         value = uint256(uint8(journal[at])) | (uint256(uint8(journal[at + 1])) << 8)
             | (uint256(uint8(journal[at + 2])) << 16) | (uint256(uint8(journal[at + 3])) << 24);
-    }
-
-    /// Where a byte string's bytes begin and how many there are, and where
-    /// the field after it begins.
-    function _bytes(bytes memory journal, uint256 at) private pure returns (uint256 length, uint256 next) {
-        (length, at) = _word(journal, at);
-        next = at + ((length + 3) / 4) * 4;
-        if (next > journal.length) revert MalformedJournal();
-    }
-
-    /// A byte string that must be one 32-byte hash.
-    function _hash(bytes memory journal, uint256 at) private pure returns (bytes32 value, uint256 next) {
-        uint256 length;
-        (length, next) = _bytes(journal, at);
-        if (length != 32) revert MalformedJournal();
-        assembly ("memory-safe") {
-            value := mload(add(add(journal, 0x20), add(at, 4)))
-        }
     }
 }

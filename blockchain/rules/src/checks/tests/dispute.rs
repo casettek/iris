@@ -1,4 +1,4 @@
-//! A dispute about one stage, and the fault proof that answers it.
+//! One-round non-interactive challenge and `pipeline_defence` rules.
 
 use super::*;
 
@@ -45,6 +45,16 @@ fn a_checkpoint_is_the_boundary_a_raster_run_commits() {
 }
 
 const TRANSITION_ID: [u8; 32] = [0x7a; 32];
+const AUTHORIZATION_ID: [u8; 32] = [0xa0; 32];
+const PIPELINE_CHECK_ID: [u8; 32] = [0x5c; 32];
+
+fn pinned() -> PinnedDefencePrograms<'static> {
+    PinnedDefencePrograms {
+        transition_image_id: &TRANSITION_ID,
+        authorization_image_id: &AUTHORIZATION_ID,
+        pipeline_check_image_id: &PIPELINE_CHECK_ID,
+    }
+}
 
 fn trace_header() -> TraceCommitmentHeader {
     TraceCommitmentHeader {
@@ -57,260 +67,245 @@ fn trace_header() -> TraceCommitmentHeader {
     }
 }
 
-/// The journal of a window proven against `trace_header()` over this
-/// checkpoint's program and inputs, ending in `state` with `output`.
-fn journal(checkpoint: &Checkpoint, state: TransitionState, output: &[u8]) -> TransitionJournal {
-    let frontier = || SerializableFrontier {
-        position: 0,
-        leaf: vec![0; 32],
-        ommers: Vec::new(),
-    };
-    TransitionJournal {
-        init_state: InitTransition {
-            init_frontier: frontier(),
-            init_storage_frontier: frontier(),
-            init_storage_root: vec![0; 32],
-            init_storage_index_root: vec![0; 32],
-            fingerprint: Fingerprint {
-                bits_packer: BitPacker::new(1),
-                bits: Vec::new(),
-                len: 0,
-            },
-        },
-        current_state: state,
-        transition_image_id: TRANSITION_ID.to_vec(),
-        authorization_image_id: vec![0xa0; 32],
-        input_manifest_commitment: hex::decode(&checkpoint.input_commitment).unwrap(),
-        program_commitment: hex::decode(&checkpoint.program_commitment).unwrap(),
-        refuted_trace_commitment: trace_header().digest(),
-        entrypoint_authorization: EntrypointAuthorization::Established,
-        output_authorization: OutputAuthorization::Established {
-            output_commitment: output.to_vec(),
-        },
-        window_is_terminal: true,
-        final_committed_root: None,
+fn stage_submission(claim: &Claim, stage: u32, claimed_output: &str) -> ChallengeSubmission {
+    ChallengeSubmission {
+        version: CHALLENGE_SUBMISSION_VERSION,
+        challenger: NO_ADDRESS.to_string(),
+        checkpoints_root: claim.submission.checkpoints_root.clone(),
+        scope: ChallengeScope::Stage,
+        stage,
+        claimed_output: claimed_output.to_string(),
+        trace_header: Some(trace_header()),
+        availability: Vec::new(),
+    }
+}
+
+fn pipeline_submission(claim: &Claim) -> ChallengeSubmission {
+    ChallengeSubmission {
+        version: CHALLENGE_SUBMISSION_VERSION,
+        challenger: NO_ADDRESS.to_string(),
+        checkpoints_root: claim.submission.checkpoints_root.clone(),
+        scope: ChallengeScope::Pipeline,
+        stage: 0,
+        claimed_output: String::new(),
+        trace_header: None,
+        availability: Vec::new(),
+    }
+}
+
+fn defence_journal(
+    claim_digest: [u8; 32],
+    scope: Scope,
+    reason: DefenceReason,
+    trace_commitment: Option<[u8; 32]>,
+    attested_output: Option<Vec<u8>>,
+    with_window_ids: bool,
+) -> DefenceJournal {
+    DefenceJournal {
+        challenge_digest: [0x11; 32],
+        claim_digest,
+        structure_digest: STRUCTURE,
+        scope,
+        reason,
+        trace_commitment: trace_commitment.map(|h| h.to_vec()),
+        attested_output,
+        consistency_image_id: PIPELINE_CHECK_ID.to_vec(),
+        authorization_image_id: with_window_ids.then(|| AUTHORIZATION_ID.to_vec()),
+        transition_image_id: with_window_ids.then(|| TRANSITION_ID.to_vec()),
     }
 }
 
 #[test]
-fn a_dispute_commitment_is_the_checkpoint_and_nothing_else() {
-    let checkpoint = Claim::honest().list.checkpoints[2].clone();
-    let bytes = dispute_commitment(&checkpoint).unwrap();
+fn a_pipeline_challenge_is_dismissed_only_by_pipeline_consistency() {
+    let claim = Claim::honest();
+    let digest = claim
+        .submission
+        .claim_digest(
+            &structure(),
+            &registered(),
+            &claim.submission.posted_run_inputs(),
+        )
+        .unwrap();
+    let challenge = pipeline_submission(&claim);
 
-    // The layout a contract writes out by hand.
-    let mut expected = vec![1, checkpoint.stage.len() as u8];
-    expected.extend_from_slice(checkpoint.stage.as_bytes());
-    for (field, last) in [
-        (&checkpoint.program_commitment, false),
-        (&checkpoint.input_commitment, true),
-    ] {
-        expected.push(32);
-        expected.extend_from_slice(&hex::decode(field).unwrap());
-        if last {
-            expected.push(0);
-        }
-    }
-    for field in [&checkpoint.output_sha256, &checkpoint.output_commitment] {
-        expected.push(32);
-        expected.extend_from_slice(&hex::decode(field).unwrap());
-    }
-    expected.extend_from_slice(&[0, 0]);
-    assert_eq!(bytes, expected);
+    let ok_journal = defence_journal(
+        digest,
+        Scope::Pipeline,
+        DefenceReason::Consistent,
+        None,
+        None,
+        false,
+    );
     assert_eq!(
-        dispute_digest(&checkpoint).unwrap().as_slice(),
-        Sha256::digest(&expected).as_slice()
+        check_defence_journal(&digest, &challenge, &ok_journal, pinned(), None),
+        Ok(())
     );
 
-    // It is a Raster pipeline commitment of one stage, so Raster's own
-    // dispute code reads it.
-    let pipeline: PipelineCommitment = postcard::from_bytes(&bytes).unwrap();
-    assert_eq!(pipeline.stages.len(), 1);
+    // Wrong claim digest.
+    let mut wrong_claim = ok_journal.clone();
+    wrong_claim.claim_digest = [0x99; 32];
     assert_eq!(
-        hex::encode(&pipeline.stages[0].program_commitment),
-        checkpoint.program_commitment
+        check_defence_journal(&digest, &challenge, &wrong_claim, pinned(), None),
+        Err(DefenceRejection::AnotherClaim)
     );
 
-    // Each of the three things a dispute reads moves the digest; where the
-    // inputs came from does not, since the input manifest hash covers them.
-    let digest = |change: fn(&mut Checkpoint)| {
-        let mut changed = Claim::honest().list.checkpoints[2].clone();
-        change(&mut changed);
-        dispute_digest(&changed)
-    };
-    let base = digest(|_| {});
-    assert_ne!(
-        digest(|c| c.program_commitment = hex::encode([3; 32])),
-        base
+    // Wrong pipeline_check image ID.
+    let mut wrong_check = ok_journal.clone();
+    wrong_check.consistency_image_id = vec![0x99; 32];
+    assert_eq!(
+        check_defence_journal(&digest, &challenge, &wrong_check, pinned(), None),
+        Err(DefenceRejection::ConsistencyImageIdMismatch)
     );
-    assert_ne!(digest(|c| c.input_commitment = hex::encode([3; 32])), base);
-    assert_ne!(digest(|c| c.output_sha256 = hex::encode([3; 32])), base);
-    assert_eq!(digest(|c| c.input_sources.clear()), base);
-    // A checkpoint that names no program cannot be disputed by a replay:
-    // the program check voids it instead.
-    assert_eq!(digest(|c| c.program_commitment.clear()), None);
+
+    // Stage scope cannot dismiss a Pipeline challenge.
+    let mut wrong_scope = ok_journal.clone();
+    wrong_scope.scope = Scope::Stage(0);
+    assert_eq!(
+        check_defence_journal(&digest, &challenge, &wrong_scope, pinned(), None),
+        Err(DefenceRejection::AnotherScope)
+    );
+
+    // Refuted cannot dismiss a Pipeline challenge.
+    let mut wrong_reason = ok_journal.clone();
+    wrong_reason.reason = DefenceReason::Refuted;
+    assert_eq!(
+        check_defence_journal(&digest, &challenge, &wrong_reason, pinned(), None),
+        Err(DefenceRejection::InvalidDefenceReason)
+    );
 }
 
 #[test]
-fn a_proof_dismisses_a_challenge_only_when_it_is_about_the_checkpoint() {
-    let checkpoint = Claim::honest().list.checkpoints[1].clone();
-    let stated = hex::encode([0x13; 32]);
-    let challenge = stage_challenge(&checkpoint, trace_header(), &stated).unwrap();
-    let defence = |journal: &TransitionJournal| {
-        check_defence(&checkpoint, &challenge, journal, &TRANSITION_ID)
-    };
+fn a_stage_challenge_is_dismissed_by_refuted_mislabelled_or_matching_consistent() {
+    let claim = Claim::honest();
+    let digest = claim
+        .submission
+        .claim_digest(
+            &structure(),
+            &registered(),
+            &claim.submission.posted_run_inputs(),
+        )
+        .unwrap();
+    let stage = 1u32;
+    let checkpoint = &claim.list.checkpoints[stage as usize];
+    let claimed_hash = procedure_definition::checkpoint::checkpoint_hash(checkpoint).unwrap();
+    let challenger_output = hex::encode([0x13; 32]);
+    let trace_digest: [u8; 32] = trace_header().digest().try_into().unwrap();
+    let challenge = stage_submission(&claim, stage, &challenger_output);
 
-    // A window that diverges from the challenger's trace, proven over the
-    // checkpoint's program and inputs: the challenge is refuted, and the
-    // journal names this checkpoint.
-    let refuted = defence(&journal(&checkpoint, TransitionState::Finished, &[])).unwrap();
-    assert_eq!(refuted.reason, DefenceReason::Refuted);
-    assert_eq!(
-        refuted.pipeline_commitment_digest,
-        dispute_digest(&checkpoint).unwrap()
+    // 1. Refuted (trace diverges from honest execution of stage 1).
+    let refuted = defence_journal(
+        digest,
+        Scope::Stage(stage),
+        DefenceReason::Refuted,
+        Some(trace_digest),
+        None,
+        true,
     );
-    assert_eq!(refuted.challenged_stage, 0);
+    assert_eq!(
+        check_defence_journal(&digest, &challenge, &refuted, pinned(), None),
+        Ok(())
+    );
 
-    // The same verdict over another program, or over other inputs, says
-    // nothing about this stage: any trace diverges from a run it is not of.
-    let mut another_program = journal(&checkpoint, TransitionState::Finished, &[]);
-    another_program.program_commitment = vec![9; 32];
+    // Wrong stage or trace or image IDs are rejected.
+    let mut other_stage = refuted.clone();
+    other_stage.scope = Scope::Stage(2);
     assert_eq!(
-        defence(&another_program),
-        Err(DefenceRejection::Refused(DefenceRefusal::AnotherProgram))
+        check_defence_journal(&digest, &challenge, &other_stage, pinned(), None),
+        Err(DefenceRejection::AnotherScope)
     );
-    let mut other_inputs = journal(&checkpoint, TransitionState::Finished, &[]);
-    other_inputs.input_manifest_commitment = vec![9; 32];
+    let mut other_trace = refuted.clone();
+    other_trace.trace_commitment = Some(vec![0x99; 32]);
     assert_eq!(
-        defence(&other_inputs),
-        Err(DefenceRejection::Refused(
-            DefenceRefusal::AnotherInputManifest
-        ))
+        check_defence_journal(&digest, &challenge, &other_trace, pinned(), None),
+        Err(DefenceRejection::AnotherTraceCommitment)
     );
-    // Nor does a window proven against another trace commitment.
-    let mut another_trace = journal(&checkpoint, TransitionState::Finished, &[]);
-    another_trace.refuted_trace_commitment = vec![9; 32];
+    let mut wrong_trans = refuted.clone();
+    wrong_trans.transition_image_id = Some(vec![0x99; 32]);
     assert_eq!(
-        defence(&another_trace),
-        Err(DefenceRejection::Refused(
-            DefenceRefusal::AnotherTraceCommitment
-        ))
+        check_defence_journal(&digest, &challenge, &wrong_trans, pinned(), None),
+        Err(DefenceRejection::TransitionImageIdMismatch)
     );
-    // Nor one verified against a guest other than the pinned one.
+    let mut wrong_auth = refuted.clone();
+    wrong_auth.authorization_image_id = Some(vec![0x99; 32]);
     assert_eq!(
-        check_defence(
-            &checkpoint,
+        check_defence_journal(&digest, &challenge, &wrong_auth, pinned(), None),
+        Err(DefenceRejection::AuthorizationImageIdMismatch)
+    );
+    let mut missing_window = refuted.clone();
+    missing_window.transition_image_id = None;
+    assert_eq!(
+        check_defence_journal(&digest, &challenge, &missing_window, pinned(), None),
+        Err(DefenceRejection::InvalidDefenceReason)
+    );
+
+    // 2. Mislabelled (terminal match attesting an output != challenger's claimed_output).
+    let honest_output = hex::decode(&checkpoint.output_sha256).unwrap();
+    let mislabelled = defence_journal(
+        digest,
+        Scope::Stage(stage),
+        DefenceReason::Mislabelled,
+        Some(trace_digest),
+        Some(honest_output),
+        true,
+    );
+    assert_eq!(
+        check_defence_journal(&digest, &challenge, &mislabelled, pinned(), None),
+        Ok(())
+    );
+    // Attesting the exact output the challenger claimed is rejected.
+    let mut same_output = mislabelled.clone();
+    same_output.attested_output = Some(vec![0x13; 32]);
+    assert_eq!(
+        check_defence_journal(&digest, &challenge, &same_output, pinned(), None),
+        Err(DefenceRejection::OutputIsTheClaimed)
+    );
+
+    // 3. Consistent on a Stage challenge: only allowed when challenger claimed
+    // the claim's own output (`O' == C_i.output_sha256`) and checkpoint opens.
+    let consistent = defence_journal(
+        digest,
+        Scope::Stage(stage),
+        DefenceReason::Consistent,
+        None,
+        None,
+        false,
+    );
+    // Rejects when challenger claimed a differing output.
+    assert_eq!(
+        check_defence_journal(
+            &digest,
             &challenge,
-            &journal(&checkpoint, TransitionState::Finished, &[]),
-            &[9; 32]
+            &consistent,
+            pinned(),
+            Some((&claimed_hash, checkpoint))
         ),
-        Err(DefenceRejection::Refused(
-            DefenceRefusal::TransitionImageIdMismatch
-        ))
+        Err(DefenceRejection::AnotherOutput)
     );
-
-    // An honest trace that ends in another output than the challenger
-    // stated: a mislabel, which also dismisses the challenge.
-    let committed = hex::decode(&checkpoint.output_sha256).unwrap();
-    let mislabelled = defence(&journal(
-        &checkpoint,
-        TransitionState::TerminalMatch,
-        &committed,
-    ))
-    .unwrap();
-    assert_eq!(mislabelled.reason, DefenceReason::Mislabelled);
-    assert_eq!(mislabelled.attested_output, Some(committed));
-    // An honest trace that ends where the challenger said: the challenge
-    // is true, and no defence exists.
+    // Accepts when a malicious challenger claimed the claim's own output.
+    let same_output_challenge = stage_submission(&claim, stage, &checkpoint.output_sha256);
     assert_eq!(
-        defence(&journal(
-            &checkpoint,
-            TransitionState::TerminalMatch,
-            &hex::decode(&stated).unwrap()
-        )),
-        Err(DefenceRejection::Refused(
-            DefenceRefusal::OutputIsTheClaimed
-        ))
-    );
-
-    // A challenge built for another checkpoint is not this one's to
-    // answer, whatever the proof says.
-    let other = Claim::honest().list.checkpoints[2].clone();
-    assert_eq!(
-        check_defence(
-            &other,
-            &challenge,
-            &journal(&other, TransitionState::Finished, &[]),
-            &TRANSITION_ID
+        check_defence_journal(
+            &digest,
+            &same_output_challenge,
+            &consistent,
+            pinned(),
+            Some((&claimed_hash, checkpoint))
         ),
-        Err(DefenceRejection::AnotherCheckpoint)
+        Ok(())
     );
-}
-
-#[test]
-fn a_contract_takes_a_fault_proof_only_of_the_challenge_it_holds() {
-    const AUTHORIZATION_ID: [u8; 32] = [0xa0; 32];
-    let checkpoint = Claim::honest().list.checkpoints[1].clone();
-    let challenge = stage_challenge(&checkpoint, trace_header(), &hex::encode([0x13; 32])).unwrap();
-    let check = |journal: &TransitionJournal| {
-        check_fault_proof(&challenge, journal, &TRANSITION_ID, &AUTHORIZATION_ID)
-    };
-    let proven = || journal(&checkpoint, TransitionState::Finished, &[]);
-    assert_eq!(check(&proven()), Ok(()));
-
-    // The cheat this rule is for: a real proof that some other trace is
-    // false, sent against this challenge.
-    let mut another_trace = proven();
-    another_trace.refuted_trace_commitment = vec![9; 32];
+    // Rejects without an opened checkpoint or with a wrong checkpoint.
     assert_eq!(
-        check(&another_trace),
-        Err(FaultProofRejection::AnotherTraceCommitment)
-    );
-    // And a real proof that this trace is not a run of some other
-    // program, or on other inputs, which is true of every trace.
-    let mut another_program = proven();
-    another_program.program_commitment = vec![9; 32];
-    assert_eq!(
-        check(&another_program),
-        Err(FaultProofRejection::AnotherProgram)
-    );
-    let mut other_inputs = proven();
-    other_inputs.input_manifest_commitment = vec![9; 32];
-    assert_eq!(
-        check(&other_inputs),
-        Err(FaultProofRejection::AnotherInputManifest)
-    );
-    // A proof whose earlier steps or whose inputs were checked by a
-    // program the contract does not pin.
-    assert_eq!(
-        check_fault_proof(&challenge, &proven(), &[9; 32], &AUTHORIZATION_ID),
-        Err(FaultProofRejection::TransitionImageIdMismatch)
+        check_defence_journal(&digest, &same_output_challenge, &consistent, pinned(), None),
+        Err(DefenceRejection::NotTheCheckpoint)
     );
     assert_eq!(
-        check_fault_proof(&challenge, &proven(), &TRANSITION_ID, &[9; 32]),
-        Err(FaultProofRejection::AuthorizationImageIdMismatch)
+        check_defence_journal(
+            &digest,
+            &same_output_challenge,
+            &consistent,
+            pinned(),
+            Some((&claimed_hash, &claim.list.checkpoints[2]))
+        ),
+        Err(DefenceRejection::NotTheCheckpoint)
     );
-    // A window that ended by matching the trace is not a fault proof,
-    // whatever output it ended in.
-    assert_eq!(
-        check(&journal(
-            &checkpoint,
-            TransitionState::TerminalMatch,
-            &[7; 32]
-        )),
-        Err(FaultProofRejection::NotAFaultVerdict)
-    );
-    // The verdict is asked first, as the contract asks it: a journal
-    // short of one has nothing else read from it.
-    let mut unfinished = journal(&checkpoint, TransitionState::TerminalMatch, &[]);
-    unfinished.refuted_trace_commitment = vec![9; 32];
-    assert_eq!(
-        check(&unfinished),
-        Err(FaultProofRejection::NotAFaultVerdict)
-    );
-
-    // Raster's own rule agrees wherever both speak.
-    assert!(check_defence(&checkpoint, &challenge, &proven(), &TRANSITION_ID).is_ok());
-    assert!(check_defence(&checkpoint, &challenge, &another_trace, &TRANSITION_ID).is_err());
-    assert!(check_defence(&checkpoint, &challenge, &another_program, &TRANSITION_ID).is_err());
-    assert!(check_defence(&checkpoint, &challenge, &other_inputs, &TRANSITION_ID).is_err());
 }

@@ -462,7 +462,7 @@ pub fn corrupt_claim(options: CorruptClaimOptions) -> Result<CorruptedClaim> {
     }
     // The liar posts the hashes of its own list, and gives its proof each
     // checkpoint as that list has it.
-    let mut posting = posting.with_checkpoints(&claimer, &list)?;
+    let posting = posting.with_checkpoints(&claimer, &list)?;
     if let Some((_, result)) = forged_outputs.last() {
         let stated = blockchain_host::posting::stated_results(&result.data, &result.index)
             .context("the forged result is not a result record")?;
@@ -649,14 +649,10 @@ pub fn lying_challenge(options: LyingChallengeOptions) -> Result<PathBuf> {
         .iter()
         .position(|checkpoint| checkpoint.stage == options.stage)
         .with_context(|| format!("the claim has no stage `{}`", options.stage))?;
-    let input_list = |dir: &Path, stage: &str| -> Result<Vec<u8>> {
-        let path = dir.join(stage_dir_name(stage)?).join(INPUT_MANIFEST_JSON);
-        fs::read(&path).with_context(|| format!("failed to read {}", path.display()))
-    };
-    let (checkpoint, input_manifest) = match &options.from_claim {
+    let checkpoint = match &options.from_claim {
         Some(lying_dir) => {
             let lying = read_checkpoint_list(&lying_dir.join(CHECKPOINT_LIST_JSON))?;
-            let checkpoint = lying
+            let mut checkpoint = lying
                 .checkpoints
                 .get(index)
                 .filter(|checkpoint| checkpoint.stage == options.stage)
@@ -668,28 +664,17 @@ pub fn lying_challenge(options: LyingChallengeOptions) -> Result<PathBuf> {
                     )
                 })?
                 .clone();
-            let input_manifest = input_list(lying_dir, &checkpoint.stage)?;
-            // A lying claim states the honest output for the stage, which a
-            // showing answers. A challenger that linked the stage wrongly
-            // has the output of that run, which is another.
-            let mut checkpoint = checkpoint;
             checkpoint.output_sha256 = corrupt_hash(&checkpoint.output_sha256);
             checkpoint.output_commitment = corrupt_hash(&checkpoint.output_commitment);
-            (checkpoint, input_manifest)
+            checkpoint
         }
-        None => {
-            let mut checkpoint = list.checkpoints[index].clone();
-            let input_manifest = input_list(claim_dir, &checkpoint.stage)?;
-            checkpoint.stage.push_str("_relabelled");
-            (checkpoint, input_manifest)
-        }
+        None => list.checkpoints[index].clone(),
     };
     let layer = blockchain_host::posting::open_layer(options.da_dir.as_deref())?;
     let submission = blockchain_host::claim_check::challenge_submission(
         &claim.checkpoints_root,
         index as u32,
         &checkpoint,
-        &input_manifest,
         &options.commitment_path,
         &options.challenger,
         layer.as_ref(),

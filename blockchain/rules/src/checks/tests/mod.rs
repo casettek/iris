@@ -5,22 +5,17 @@ use super::*;
 
 use std::path::PathBuf;
 
-use super::stage_dispute::{DefenceRefusal, PipelineCommitment};
-use raster_core::transition::{TraceCommitmentHeader, TransitionJournal};
+use raster_core::fingerprint::BitPacker;
+use raster_core::pipeline_structure::challenge::{DefenceJournal, DefenceReason};
+use raster_core::pipeline_structure::checks::Scope;
+use raster_core::transition::TraceCommitmentHeader;
 
 use sha2::{Digest, Sha256};
 
 use crate::availability::{BlobContents, PostedBlob};
 use inference_manifest::native_run::{model_id_of, ModelCommitment, ModelManifest};
 use procedure_definition::checkpoint::{checkpoints_root, Checkpoint, CheckpointList};
-
-use super::stage_dispute::DefenceReason;
 use procedure_definition::procedure_kind::ProcedureKind;
-use raster_core::fingerprint::{BitPacker, Fingerprint};
-use raster_core::transition::{
-    EntrypointAuthorization, InitTransition, OutputAuthorization, SerializableFrontier,
-    TransitionState,
-};
 
 mod checkpoints;
 mod dispute;
@@ -285,16 +280,6 @@ impl Claim {
 
     fn opened(&self) -> CheckpointHashes {
         CheckpointHashes::open(&self.submission, &self.hashes).unwrap()
-    }
-
-    /// Whether stage `stage`'s input list can be read, as a challenger
-    /// pointing at it would have a contract say.
-    fn readable(&self, stage: u32) -> std::result::Result<Option<ClaimFault>, ChallengeRefusal> {
-        self.opened().check_readable(
-            stage,
-            &self.list.checkpoints[stage as usize],
-            &self.manifests[stage as usize],
-        )
     }
 
     /// Whether the check the claim's records name for `input` of its result

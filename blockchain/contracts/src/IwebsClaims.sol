@@ -57,13 +57,17 @@ contract IwebsClaims {
     uint64 public immutable faultProofPeriod;
     /// RISC Zero's verifier of a Groth16 proof.
     IRiscZeroVerifier public immutable verifier;
-    /// Raster's transition program: the one a fault proof is a proof of.
+    /// Raster's transition program: the inner window program a defence proof
+    /// verifies for an execution dispute.
     bytes32 public immutable transitionImageId;
-    /// Raster's authorization program: the one a fault proof's inputs were
-    /// checked by, and a wiring proof's.
+    /// Raster's authorization program: the inner program a transition window
+    /// verifies a stage's input manifest with.
     bytes32 public immutable authorizationImageId;
-    /// Raster's check program: the one a wiring proof is a proof of.
+    /// Raster's check program: the program a wiring proof is a proof of, and
+    /// the inner consistency program a defence proof verifies.
     bytes32 public immutable pipelineCheckImageId;
+    /// Raster's defence program: the program `defendChallenge` verifies.
+    bytes32 public immutable pipelineDefenceImageId;
 
     /// A claim a challenger showed void, the stage it pointed at and when.
     struct Voided {
@@ -80,7 +84,11 @@ contract IwebsClaims {
         bytes32 indexed claimId, bytes32 indexed procedure, address indexed claimer, bytes32 checkpointsRoot
     );
     event ChallengeAdmitted(
-        bytes32 indexed challengeId, bytes32 indexed claimId, address indexed challenger, uint32 stage
+        bytes32 indexed challengeId,
+        bytes32 indexed claimId,
+        address indexed challenger,
+        ChallengeScope scope,
+        uint32 stage
     );
     event ChallengeDismissed(bytes32 indexed challengeId, bytes32 indexed claimId);
     event ClaimVoided(bytes32 indexed claimId, uint32 stage, ClaimFault fault);
@@ -125,7 +133,6 @@ contract IwebsClaims {
     error NotTheStatedRecords();
     error AnotherClaim();
     error NotAFaultVerdict();
-    error AuthorizationImageIdMismatch();
     error ProofNotVerified();
 
     constructor(
@@ -138,7 +145,8 @@ contract IwebsClaims {
         IRiscZeroVerifier verifier_,
         bytes32 transitionImageId_,
         bytes32 authorizationImageId_,
-        bytes32 pipelineCheckImageId_
+        bytes32 pipelineCheckImageId_,
+        bytes32 pipelineDefenceImageId_
     ) {
         registry = registry_;
         oracle = oracle_;
@@ -152,6 +160,7 @@ contract IwebsClaims {
         transitionImageId = transitionImageId_;
         authorizationImageId = authorizationImageId_;
         pipelineCheckImageId = pipelineCheckImageId_;
+        pipelineDefenceImageId = pipelineDefenceImageId_;
     }
 
     // ----------------------------------------------------------------- claim
@@ -179,7 +188,7 @@ contract IwebsClaims {
         );
         _checkHolds(claim);
         bytes32 statedDigest = _checkStatedRecords(procedure, claim);
-        (bytes32 claimDigest, bytes32 headerStart) = _checkHeader(claim);
+        bytes32 claimDigest = _checkHeader(claim);
 
         claims[claimId] = Accepted({
             procedure: claim.procedure,
@@ -188,8 +197,7 @@ contract IwebsClaims {
             checkpointsRoot: claim.checkpointsRoot,
             submittedAt: uint64(block.timestamp),
             claimDigest: claimDigest,
-            statedDigest: statedDigest,
-            headerStart: headerStart
+            statedDigest: statedDigest
         });
         emit ClaimAccepted(claimId, claim.procedure, claim.claimer, claim.checkpointsRoot);
     }
@@ -304,9 +312,8 @@ contract IwebsClaims {
 
     /// Raster's claim digest: the hash of the header `RasterClaim` makes of
     /// the claim, from the procedure and from the run inputs the claim
-    /// posted, taken here in the order its blobs state them. With it, the
-    /// hash of that header up to its checkpoints root.
-    function _checkHeader(Claim memory claim) private view returns (bytes32, bytes32) {
+    /// posted, taken here in the order its blobs state them.
+    function _checkHeader(Claim memory claim) private view returns (bytes32) {
         uint256 count;
         for (uint256 i = 0; i < claim.availability.length; i++) {
             count += claim.availability[i].contents.runInputs.length;
@@ -419,8 +426,9 @@ contract IwebsClaims {
     function submitChallenge(bytes calldata encoded) external returns (bytes32 challengeId) {
         bytes32 claimId;
         address challenger;
+        ChallengeScope scope;
         uint32 stage;
-        (challengeId, claimId, challenger, stage) = IwebsChallenge.admit(
+        (challengeId, claimId, challenger, scope, stage) = IwebsChallenge.admit(
             claims,
             challenges,
             IwebsChallenge.Posting({
@@ -433,22 +441,23 @@ contract IwebsClaims {
             }),
             encoded
         );
-        emit ChallengeAdmitted(challengeId, claimId, challenger, stage);
+        emit ChallengeAdmitted(challengeId, claimId, challenger, scope, stage);
     }
 
-    /// Show a challenger's trace false with a Raster fault proof:
-    /// `IwebsChallenge.faultProof`.
-    function submitFaultProof(bytes calldata encoded) external {
-        (bytes32 challengeId, bytes32 claimId) =
-            IwebsChallenge.faultProof(challenges, verifier, transitionImageId, authorizationImageId, encoded);
-        emit ChallengeDismissed(challengeId, claimId);
-    }
-
-    /// Dismiss a challenge by a proof that its checkpoint is linked wrongly,
-    /// or by showing the claim's own checkpoint: `IwebsChallenge.dismiss`.
-    function dismissChallenge(bytes calldata encoded) external {
-        (bytes32 challengeId, bytes32 claimId) = IwebsChallenge.dismiss(
-            claims, challenges, verifier, authorizationImageId, pipelineCheckImageId, encoded
+    /// Refute an admitted challenge in one call with a Groth16 proof of
+    /// Raster's `pipeline_defence` guest: `IwebsChallenge.defend`.
+    function defendChallenge(bytes calldata encoded) external {
+        (bytes32 challengeId, bytes32 claimId) = IwebsChallenge.defend(
+            claims,
+            challenges,
+            verifier,
+            IwebsChallenge.Programs({
+                transitionImageId: transitionImageId,
+                authorizationImageId: authorizationImageId,
+                pipelineCheckImageId: pipelineCheckImageId,
+                pipelineDefenceImageId: pipelineDefenceImageId
+            }),
+            encoded
         );
         emit ChallengeDismissed(challengeId, claimId);
     }
@@ -514,9 +523,6 @@ contract IwebsClaims {
         uint32 stage;
         if (shown.fault == ClaimFault.Wiring) {
             found = _wiringFault(claim, shown);
-        } else if (shown.fault == ClaimFault.UnreadableInputs) {
-            stage = shown.stage;
-            found = _unreadableInputs(claim, shown);
         } else if (shown.fault == ClaimFault.NotTheReadCheck) {
             stage = claim.checkpointCount - 1;
             found = _anotherReadCheck(claim, shown);
@@ -526,38 +532,17 @@ contract IwebsClaims {
     }
 
     /// `wiring_proof_is_of`: a proof of Raster's check program that states a
-    /// fault, of this claim's header, under the procedure's structure. Which
-    /// fault it states is not read.
+    /// fault, of this claim's header, under the procedure's structure.
     function _wiringFault(Accepted memory claim, ShownFault memory shown) private view returns (ClaimFault) {
         CheckVerdict memory verdict = RasterJournal.readCheck(shown.journal);
         if (!verdict.fault) revert NotAFaultVerdict();
-        // The digest is of a header this contract made of the procedure's
-        // structure, and the check program holds a claim to the structure its
-        // header names, so a proof of this digest is of that structure.
         if (verdict.claimDigest != claim.claimDigest) revert AnotherClaim();
-        // The journal names the program a stage's input list was read by. A
-        // proof that names another read it by nothing this contract knows.
-        if (verdict.authorized && verdict.authorizationImageId != authorizationImageId) {
-            revert AuthorizationImageIdMismatch();
-        }
         _verify(shown.seal, pipelineCheckImageId, shown.journal);
         return ClaimFault.Wiring;
     }
 
-    /// `check_readable`: a stage's input list is not one every reader takes
-    /// the same way and Raster's authorization program reads.
-    function _unreadableInputs(Accepted memory claim, ShownFault memory shown) private pure returns (ClaimFault) {
-        _open(claim, shown.stage, shown.checkpoint, shown.path);
-        if (sha256(shown.manifest) != shown.checkpoint.inputCommitment) revert NotTheInputManifest();
-        (bool readable,,) = InputManifest.commitmentOf(shown.manifest, "");
-        return readable ? ClaimFault.None : ClaimFault.UnreadableInputs;
-    }
-
     /// `check_read_check`: the checkpoint the claim's records name for an
-    /// input of its result stage did not produce what that stage loaded. A
-    /// record is taken from the check at that position, and the result stage
-    /// is too short to be disputed, so the position is held here. Raster's
-    /// proof holds the result stage to the stage the structure gives it.
+    /// input of its result stage did not produce what that stage loaded.
     function _anotherReadCheck(Accepted memory claim, ShownFault memory shown) private pure returns (ClaimFault) {
         if (IwebsEncoding.statedRecordsDigest(shown.stated) != claim.statedDigest) revert NotTheStatedRecords();
         _open(claim, claim.checkpointCount - 1, shown.checkpoint, shown.path);
@@ -566,7 +551,7 @@ contract IwebsClaims {
         if (!named) revert NoStatedCheck();
         (bool readable, bool found, bool is32, bytes32 loaded) =
             InputManifest.valueOf(shown.manifest, bytes(shown.input));
-        if (!readable) return ClaimFault.UnreadableInputs;
+        if (!readable) revert NotTheInputManifest();
         if (!found) revert NotAnInput();
         _open(claim, position, shown.producer, shown.producerPath);
         return is32 && shown.producer.outputCommitment == loaded ? ClaimFault.None : ClaimFault.NotTheReadCheck;

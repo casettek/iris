@@ -12,16 +12,21 @@ use std::path::Path;
 use anyhow::{ensure, Context, Result};
 use blockchain_evm::{
     abi_encode, attestation_digest, call_with_bytes, challenge_id, challenge_token, claim_id,
-    claim_token, dismissal_token, fault_proof_token, procedure_token, read_fault_journal,
-    Dismissed, FaultVerdict,
+    claim_token, defence_token, procedure_token, read_defence_journal, DefenceVerdict,
 };
 use blockchain_rules::availability::{AvailabilityProof, HostAttestation, PostedBlob};
-use blockchain_rules::checks::{ChallengeSubmission, CheckpointHashes, ClaimSubmission};
+use blockchain_rules::checks::{
+    check_defence_journal, ChallengeScope, ChallengeSubmission, ClaimSubmission,
+    PinnedDefencePrograms,
+};
 use procedure_definition::{
     checkpoint_opening, read_checkpoint_hashes, read_checkpoint_list, read_json, CHECKPOINTS_TXT,
     CHECKPOINT_LIST_JSON,
 };
+use raster_core::pipeline_structure::challenge::{DefenceJournal, DefenceReason};
+use raster_core::pipeline_structure::checks::Scope;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::posting::PostingLayer;
 
@@ -58,9 +63,10 @@ pub fn claim_call(submission_path: &Path) -> Result<Value> {
     Ok(call)
 }
 
-/// The call that submits a challenge of a claim. The hash the claim has at
-/// the disputed stage and the path that opens it are read from the claim's
-/// `checkpoints.txt`, in the directory its submission is in.
+/// The call that submits a challenge of a claim. For a stage challenge, the
+/// hash the claim has at the disputed stage and the path that opens it are
+/// read from the claim's `checkpoints.txt`, in the directory its submission is
+/// in.
 pub fn challenge_call(challenge_path: &Path, claim_submission_path: &Path) -> Result<Value> {
     let opened = OpenedChallenge::read(challenge_path, claim_submission_path)?;
     let mut call = call("submitChallenge", &abi_encode(&opened.token()?));
@@ -70,26 +76,34 @@ pub fn challenge_call(challenge_path: &Path, claim_submission_path: &Path) -> Re
     Ok(call)
 }
 
-/// A challenge with the hash the claim has at the stage it disputes and the
-/// path that opens it, read from the claim's directory.
+/// A challenge with (for stage challenges) the hash the claim has at the stage
+/// it disputes and the path that opens it, read from the claim's directory.
 struct OpenedChallenge {
     claim_id: [u8; 32],
     claim: ClaimSubmission,
     challenge: ChallengeSubmission,
-    /// The claim's `checkpoints.txt`.
-    hashes_txt: Vec<u8>,
-    claimed: String,
+    claimed: Option<String>,
     path: Vec<String>,
 }
 
 impl OpenedChallenge {
     fn token(&self) -> Result<blockchain_evm::Token> {
-        challenge_token(&self.claim_id, &self.challenge, &self.claimed, &self.path)
+        challenge_token(
+            &self.claim_id,
+            &self.challenge,
+            self.claimed.as_deref(),
+            &self.path,
+        )
     }
 
     /// The id the contract gives the challenge.
     fn id(&self) -> Result<[u8; 32]> {
-        challenge_id(&self.claim_id, &self.challenge, &self.claimed, &self.path)
+        challenge_id(
+            &self.claim_id,
+            &self.challenge,
+            self.claimed.as_deref(),
+            &self.path,
+        )
     }
 
     fn read(challenge_path: &Path, claim_submission_path: &Path) -> Result<Self> {
@@ -101,152 +115,38 @@ impl OpenedChallenge {
             challenge.checkpoints_root,
             claim.checkpoints_root
         );
-        let dir = claim_submission_path
-            .parent()
-            .context("the claim submission has no directory")?;
-        let hashes_path = dir.join(CHECKPOINTS_TXT);
-        let hashes = read_checkpoint_hashes(&hashes_path)?;
-        let stage = challenge.stage as usize;
-        let claimed = hashes
-            .get(stage)
-            .with_context(|| format!("the claim has no checkpoint {stage}"))?
-            .clone();
+        let (claimed, path) = match challenge.scope {
+            ChallengeScope::Stage => {
+                let dir = claim_submission_path
+                    .parent()
+                    .context("the claim submission has no directory")?;
+                let hashes_path = dir.join(CHECKPOINTS_TXT);
+                let hashes = read_checkpoint_hashes(&hashes_path)?;
+                let stage = challenge.stage as usize;
+                let claimed = hashes
+                    .get(stage)
+                    .with_context(|| format!("the claim has no checkpoint {stage}"))?
+                    .clone();
+                let path = checkpoint_opening(&hashes, stage)?;
+                (Some(claimed), path)
+            }
+            ChallengeScope::Pipeline => (None, Vec::new()),
+        };
         Ok(Self {
             claim_id: claim_id(&claim)?,
-            path: checkpoint_opening(&hashes, stage)?,
-            hashes_txt: std::fs::read(&hashes_path)
-                .with_context(|| format!("failed to read {}", hashes_path.display()))?,
             claimed,
+            path,
             claim,
             challenge,
         })
     }
-
-    /// The challenger's checkpoint of the stage.
-    fn challenged(&self) -> Result<procedure_definition::Checkpoint> {
-        self.challenge
-            .checkpoint()
-            .context("the challenge's commitment is not one stage's checkpoint")
-    }
-
-    /// The claim's hashes, held to its root.
-    fn hashes(&self) -> Result<CheckpointHashes> {
-        CheckpointHashes::open(&self.claim, &self.hashes_txt)
-            .map_err(|refusal| anyhow::anyhow!("the claim's hashes: {refusal}"))
-    }
-}
-
-/// The call that dismisses a challenge with a proof that its checkpoint is
-/// linked wrongly: `receipt_path` is the `linking_proof.bin` that `iwebs
-/// challenge answer --prove` wrote.
-///
-/// `rejection` is the contract error the proof would be refused with, by the
-/// checks `IwebsChallenge.dismiss` makes of the journal, or null. The call is
-/// written either way: whether a contract agrees is the contract's to say.
-pub fn linking_dismissal_call(
-    challenge_path: &Path,
-    claim_submission_path: &Path,
-    procedure: &blockchain_rules::registry::Procedure,
-    receipt_path: &Path,
-) -> Result<Value> {
-    let opened = OpenedChallenge::read(challenge_path, claim_submission_path)?;
-    let proof = sealed_wiring_proof(receipt_path)?;
-    // A header ends in its checkpoints root: the claim's own header up to
-    // there is what its header with one checkpoint swapped starts with.
-    let header = opened
-        .claim
-        .header(
-            &procedure.structure_digest,
-            &procedure.inputs,
-            &opened.claim.posted_run_inputs(),
-        )
-        .map_err(|rejection| {
-            anyhow::anyhow!("a contract makes no header of the claim: {rejection}")
-        })?;
-    let header = postcard::to_allocvec(&header).context("failed to encode the header")?;
-    let header_start = &header[..header.len() - 32];
-    let rejection = opened
-        .hashes()?
-        .linking_proof_dismisses(
-            &procedure.structure_digest,
-            &procedure.inputs,
-            &opened.claim,
-            opened.challenge.stage,
-            &opened.challenged()?,
-            &proof.decoded,
-        )
-        .err();
-    let id = opened.id()?;
-    let mut call = call(
-        "dismissChallenge",
-        &abi_encode(&dismissal_token(
-            &id,
-            &Dismissed::Linking {
-                journal: &proof.journal,
-                seal: &proof.seal,
-                header_start,
-            },
-        )?),
-    );
-    call["challenge"] = json!(hex0x(&id));
-    call["claim"] = json!(hex0x(&opened.claim_id));
-    call["way"] = json!("linking");
-    call["proves"] = json!(proof.decoded.fault.to_string());
-    call["rejection"] = json!(rejection.as_ref().map(|rejection| rejection.name()));
-    Ok(call)
-}
-
-/// The call that dismisses a challenge by showing the claim's own checkpoint
-/// of the stage, read with its input list from the claim's directory: the
-/// one the claim was built in.
-///
-/// `rejection` is as for [`linking_dismissal_call`], by the checks a contract
-/// makes of what is shown.
-pub fn showing_dismissal_call(
-    challenge_path: &Path,
-    claim_submission_path: &Path,
-) -> Result<Value> {
-    let opened = OpenedChallenge::read(challenge_path, claim_submission_path)?;
-    let dir = claim_submission_path
-        .parent()
-        .context("the claim submission has no directory")?;
-    let list = read_checkpoint_list(&dir.join(CHECKPOINT_LIST_JSON))?;
-    let stage = opened.challenge.stage;
-    let checkpoint = list
-        .checkpoints
-        .get(stage as usize)
-        .with_context(|| format!("the claim has no checkpoint {stage}"))?;
-    let list_path = dir
-        .join(crate::posted::stage_dir_name(&checkpoint.stage)?)
-        .join(crate::posted::INPUT_MANIFEST_JSON);
-    let input_manifest = std::fs::read(&list_path)
-        .with_context(|| format!("failed to read {}", list_path.display()))?;
-    let rejection = opened
-        .hashes()?
-        .showing_dismisses(stage, checkpoint, &input_manifest, &opened.challenged()?)
-        .err();
-    let id = opened.id()?;
-    let mut call = call(
-        "dismissChallenge",
-        &abi_encode(&dismissal_token(
-            &id,
-            &Dismissed::Showing {
-                checkpoint,
-                path: &opened.path,
-                input_manifest: &input_manifest,
-            },
-        )?),
-    );
-    call["challenge"] = json!(hex0x(&id));
-    call["claim"] = json!(hex0x(&opened.claim_id));
-    call["way"] = json!("showing");
-    call["rejection"] = json!(rejection.as_ref().map(|rejection| rejection.name()));
-    Ok(call)
 }
 
 /// The ids of Raster's proof programs, which a contract pins: the transition
-/// program a fault proof is a proof of, the authorization program a stage's
-/// input list is read by, and the check program a wiring proof is a proof of.
+/// program a stage execution fault window is a proof of, the authorization
+/// program its input manifest is checked by, the check program a wiring proof
+/// or consistency proof is a proof of, and the defence program that composes
+/// them into one Groth16 proof.
 pub fn proof_programs() -> Value {
     json!({
         "transition_image_id": hex0x(&raster_prover::pipeline_check::transition_guest_image_id()),
@@ -254,6 +154,8 @@ pub fn proof_programs() -> Value {
             hex0x(&raster_prover::authorization::authorization_guest_image_id()),
         "pipeline_check_image_id":
             hex0x(&raster_prover::pipeline_check::pipeline_check_guest_image_id()),
+        "pipeline_defence_image_id":
+            hex0x(&raster_prover::pipeline_check::pipeline_defence_guest_image_id()),
     })
 }
 
@@ -296,14 +198,13 @@ pub fn sealed_wiring_proof(receipt_path: &Path) -> Result<SealedWiringProof> {
     use raster_core::pipeline_structure::checks::PipelineFaultKind;
     let (kind, stage) = match &decoded.fault {
         PipelineFaultKind::Identity { stage } => (0, *stage),
-        PipelineFaultKind::Input { stage, .. } => (1, *stage),
+        PipelineFaultKind::Input { stage } => (1, *stage),
         PipelineFaultKind::Layout { .. } => (2, 0),
         PipelineFaultKind::Result => (3, 0),
     };
     ensure!(
         read.claim_digest == decoded.claim_digest
             && read.structure_digest == decoded.structure_digest
-            && read.authorization_image_id.map(|id| id.to_vec()) == decoded.authorization_image_id
             && read.kind == kind
             && read.stage == stage,
         "the contract would read other fields from the journal than it holds"
@@ -328,68 +229,75 @@ pub fn wiring_proof_parts(receipt_path: &Path) -> Result<Value> {
         "verdict": {
             "claim_digest": hex0x(&proof.decoded.claim_digest),
             "structure_digest": hex0x(&proof.decoded.structure_digest),
-            "authorization_image_id": proof.decoded.authorization_image_id.as_deref().map(hex0x),
             "pipeline_check_image_id":
                 hex0x(&raster_prover::pipeline_check::pipeline_check_guest_image_id()),
         },
     }))
 }
 
-/// A fault proof as a contract is given it.
-struct SealedFaultProof {
+/// A defence proof (`pipeline_defence`) as a contract is given it.
+pub struct SealedDefenceProof {
     /// The journal's bytes as RISC Zero wrote them.
-    journal: Vec<u8>,
+    pub journal: Vec<u8>,
     /// The verifier's selector, then the Groth16 proof.
-    seal: Vec<u8>,
-    decoded: raster_core::transition::TransitionJournal,
-    /// The journal as the contract reads it, or `None` short of a verdict.
-    verdict: Option<FaultVerdict>,
+    pub seal: Vec<u8>,
+    /// The defence journal decoded by RISC Zero.
+    pub decoded: DefenceJournal,
+    /// The journal as `RasterJournal.readDefence` reads it.
+    pub verdict: DefenceVerdict,
 }
 
-/// Read a fault proof (`fault.receipt`) and lay it out for a contract. Only a
-/// Groth16 proof is verified on chain, and only one this build of Raster
-/// verifies is worth sending.
-fn sealed_fault_proof(receipt_path: &Path) -> Result<SealedFaultProof> {
+fn defence_reason_name(reason: DefenceReason) -> &'static str {
+    match reason {
+        DefenceReason::Consistent => "consistent",
+        DefenceReason::Refuted => "refuted",
+        DefenceReason::Mislabelled => "mislabelled",
+    }
+}
+
+/// Read a defence proof (`defence_proof.bin`) and lay it out for a contract.
+/// Only a Groth16 proof is verified on chain, and only one this build of
+/// Raster verifies is worth sending.
+pub fn sealed_defence_proof(receipt_path: &Path) -> Result<SealedDefenceProof> {
     let bytes = std::fs::read(receipt_path)
-        .with_context(|| format!("reading the fault proof {}", receipt_path.display()))?;
+        .with_context(|| format!("reading the defence proof {}", receipt_path.display()))?;
     let receipt: risc0_zkvm::Receipt =
-        postcard::from_bytes(&bytes).context("the fault proof is not a RISC Zero receipt")?;
+        postcard::from_bytes(&bytes).context("the defence proof is not a RISC Zero receipt")?;
     let risc0_zkvm::InnerReceipt::Groth16(inner) = &receipt.inner else {
-        anyhow::bail!("the fault proof is not a Groth16 proof, the one kind a contract verifies");
+        anyhow::bail!("the defence proof is not a Groth16 proof, the one kind a contract verifies");
     };
-    receipt
-        .verify(raster_prover::TRANSITION_GUEST_ID)
-        .context("the fault proof does not verify as one of Raster's transition program")?;
-    let decoded: raster_core::transition::TransitionJournal = receipt
-        .journal
-        .decode()
-        .context("the fault proof's journal is not a transition journal")?;
+    let decoded = raster_prover::pipeline_check::verify_pipeline_defence(&receipt)
+        .map_err(|error| anyhow::anyhow!("the defence proof does not verify: {error}"))?;
     let journal = receipt.journal.bytes.clone();
-    // The contract finds its fields by walking the journal's bytes. That
-    // reading is held to the decoded journal here, so a journal laid out
-    // another way is caught before anything is sent.
-    let verdict = read_fault_journal(&journal)
-        .context("the journal's bytes are not laid out as the contract reads them")?;
-    let finished = matches!(
-        decoded.current_state,
-        raster_core::transition::TransitionState::Finished
-    );
+    let verdict = read_defence_journal(&journal)
+        .context("the defence journal's bytes are not laid out as the contract reads them")?;
+    let (is_pipeline, stage) = match decoded.scope {
+        Scope::Stage(stage) => (false, stage),
+        Scope::Pipeline => (true, 0),
+    };
+    let reason = match decoded.reason {
+        DefenceReason::Consistent => 0,
+        DefenceReason::Refuted => 1,
+        DefenceReason::Mislabelled => 2,
+    };
     ensure!(
-        match &verdict {
-            None => !finished,
-            Some(read) =>
-                finished
-                    && read.transition_image_id.as_slice() == decoded.transition_image_id
-                    && read.authorization_image_id.as_slice() == decoded.authorization_image_id
-                    && read.input_manifest.as_slice() == decoded.input_manifest_commitment
-                    && read.program.as_slice() == decoded.program_commitment
-                    && read.refuted_trace.as_slice() == decoded.refuted_trace_commitment,
-        },
-        "the contract would read other fields from the journal than it holds"
+        verdict.challenge_digest == decoded.challenge_digest
+            && verdict.claim_digest == decoded.claim_digest
+            && verdict.structure_digest == decoded.structure_digest
+            && verdict.is_pipeline == is_pipeline
+            && verdict.stage == stage
+            && verdict.reason == reason
+            && verdict.trace_commitment.map(|id| id.to_vec()) == decoded.trace_commitment
+            && verdict.attested_output.map(|id| id.to_vec()) == decoded.attested_output
+            && verdict.consistency_image_id.as_slice() == decoded.consistency_image_id
+            && verdict.authorization_image_id.map(|id| id.to_vec())
+                == decoded.authorization_image_id
+            && verdict.transition_image_id.map(|id| id.to_vec()) == decoded.transition_image_id,
+        "the contract would read other fields from the defence journal than it holds"
     );
     let mut seal = inner.verifier_parameters.as_bytes()[..4].to_vec();
     seal.extend(&inner.seal);
-    Ok(SealedFaultProof {
+    Ok(SealedDefenceProof {
         journal,
         seal,
         decoded,
@@ -397,55 +305,122 @@ fn sealed_fault_proof(receipt_path: &Path) -> Result<SealedFaultProof> {
     })
 }
 
-fn fault_proof_fields(proof: &SealedFaultProof) -> Value {
+fn defence_proof_fields(proof: &SealedDefenceProof) -> Value {
     json!({
         "journal": hex0x(&proof.journal),
         "seal": hex0x(&proof.seal),
-        "verdict": proof.verdict.as_ref().map(|verdict| json!({
-            "transition_image_id": hex0x(&verdict.transition_image_id),
-            "authorization_image_id": hex0x(&verdict.authorization_image_id),
-            "input_manifest": hex0x(&verdict.input_manifest),
-            "program": hex0x(&verdict.program),
-            "refuted_trace": hex0x(&verdict.refuted_trace),
-        })),
+        "reason": defence_reason_name(proof.decoded.reason),
+        "verdict": {
+            "challenge_digest": hex0x(&proof.verdict.challenge_digest),
+            "claim_digest": hex0x(&proof.verdict.claim_digest),
+            "structure_digest": hex0x(&proof.verdict.structure_digest),
+            "scope": if proof.verdict.is_pipeline {
+                json!("pipeline")
+            } else {
+                json!({ "stage": proof.verdict.stage })
+            },
+            "reason": defence_reason_name(proof.decoded.reason),
+            "trace_commitment": proof.verdict.trace_commitment.as_ref().map(|h| hex0x(h)),
+            "attested_output": proof.verdict.attested_output.as_ref().map(|h| hex0x(h)),
+            "consistency_image_id": hex0x(&proof.verdict.consistency_image_id),
+            "authorization_image_id": proof.verdict.authorization_image_id.as_ref().map(|h| hex0x(h)),
+            "transition_image_id": proof.verdict.transition_image_id.as_ref().map(|h| hex0x(h)),
+            "pipeline_defence_image_id":
+                hex0x(&raster_prover::pipeline_check::pipeline_defence_guest_image_id()),
+        },
     })
 }
 
-/// A fault proof's journal and seal as a contract takes them, and what the
+/// A defence proof's journal and seal as a contract takes them, and what the
 /// contract reads from the journal. Of no challenge: this is the proof alone.
-pub fn fault_proof_parts(receipt_path: &Path) -> Result<Value> {
-    Ok(fault_proof_fields(&sealed_fault_proof(receipt_path)?))
+pub fn defence_proof_parts(receipt_path: &Path) -> Result<Value> {
+    Ok(defence_proof_fields(&sealed_defence_proof(receipt_path)?))
 }
 
-/// The call that answers a challenge with a fault proof of its trace.
+/// The call that dismisses a challenge with a `pipeline_defence` Groth16 proof.
 ///
 /// `rejection` is the contract error the proof would be refused with, by the
-/// checks `IwebsClaims.submitFaultProof` makes of the journal, or null. The
-/// call is written either way: whether a contract agrees is the contract's to
-/// say.
-pub fn fault_proof_call(
+/// checks `IwebsChallenge.defend` makes of the journal, or null. The call is
+/// written either way: whether a contract agrees is the contract's to say.
+pub fn defence_call(
     challenge_path: &Path,
     claim_submission_path: &Path,
+    procedure: &blockchain_rules::registry::Procedure,
     receipt_path: &Path,
 ) -> Result<Value> {
     let opened = OpenedChallenge::read(challenge_path, claim_submission_path)?;
-    let proof = sealed_fault_proof(receipt_path)?;
-    let rejection = blockchain_rules::checks::check_fault_proof(
-        &opened.challenge.challenge,
+    let proof = sealed_defence_proof(receipt_path)?;
+    let header = opened
+        .claim
+        .header(
+            &procedure.structure_digest,
+            &procedure.inputs,
+            &opened.claim.posted_run_inputs(),
+        )
+        .map_err(|rejection| {
+            anyhow::anyhow!("a contract makes no header of the claim: {rejection}")
+        })?;
+    let claim_digest: [u8; 32] =
+        Sha256::digest(postcard::to_allocvec(&header).context("failed to encode the header")?)
+            .into();
+
+    // A Stage challenge answered with `Consistent` (challenger claimed the
+    // honest output on a consistent stage) opens the claim's checkpoint so
+    // `IwebsChallenge.defend` can verify `C_i.outputSha256 == claimedOutput`.
+    let opened_checkpoint = if opened.challenge.scope == ChallengeScope::Stage
+        && proof.decoded.reason == DefenceReason::Consistent
+    {
+        let dir = claim_submission_path
+            .parent()
+            .context("the claim submission has no directory")?;
+        let list = read_checkpoint_list(&dir.join(CHECKPOINT_LIST_JSON))?;
+        let stage = opened.challenge.stage as usize;
+        let checkpoint = list
+            .checkpoints
+            .get(stage)
+            .with_context(|| format!("the claim has no checkpoint {stage}"))?
+            .clone();
+        Some(checkpoint)
+    } else {
+        None
+    };
+
+    let transition_id = raster_prover::pipeline_check::transition_guest_image_id();
+    let authorization_id = raster_prover::authorization::authorization_guest_image_id();
+    let pipeline_check_id = raster_prover::pipeline_check::pipeline_check_guest_image_id();
+    let rejection = check_defence_journal(
+        &claim_digest,
+        &opened.challenge,
         &proof.decoded,
-        &raster_prover::pipeline_check::transition_guest_image_id(),
-        &raster_prover::authorization::authorization_guest_image_id(),
+        PinnedDefencePrograms {
+            transition_image_id: &transition_id,
+            authorization_image_id: &authorization_id,
+            pipeline_check_image_id: &pipeline_check_id,
+        },
+        opened_checkpoint
+            .as_ref()
+            .zip(opened.claimed.as_deref())
+            .map(|(checkpoint, claimed)| (claimed, checkpoint)),
     )
     .err();
+
     let id = opened.id()?;
     let mut call = call(
-        "submitFaultProof",
-        &abi_encode(&fault_proof_token(&id, &proof.journal, &proof.seal)),
+        "defendChallenge",
+        &abi_encode(&defence_token(
+            &id,
+            &proof.journal,
+            &proof.seal,
+            opened_checkpoint
+                .as_ref()
+                .map(|checkpoint| (checkpoint, opened.path.as_slice())),
+        )?),
     );
     call["challenge"] = json!(hex0x(&id));
     call["claim"] = json!(hex0x(&opened.claim_id));
+    call["reason"] = json!(defence_reason_name(proof.decoded.reason));
     call["rejection"] = json!(rejection.as_ref().map(|rejection| rejection.name()));
-    call["proof"] = fault_proof_fields(&proof);
+    call["proof"] = defence_proof_fields(&proof);
     Ok(call)
 }
 
@@ -523,105 +498,6 @@ pub fn attest_submission(path: &Path, layer: &dyn PostingLayer) -> Result<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use raster_core::fingerprint::{BitPacker, Fingerprint};
-    use raster_core::transition::{
-        EntrypointAuthorization, InitTransition, OutputAuthorization, SerializableFrontier,
-        TransitionJournal, TransitionState,
-    };
-
-    /// A journal whose opening state has the given sizes: what moves the
-    /// fields a contract reads.
-    fn journal(
-        ommers: usize,
-        leaf: usize,
-        bits: usize,
-        state: TransitionState,
-    ) -> TransitionJournal {
-        let frontier = |position: u64| SerializableFrontier {
-            position,
-            leaf: vec![0x11; leaf],
-            ommers: (0..ommers)
-                .map(|index| raster_core::merkle::to_node_hash(&[index as u8; 32]))
-                .collect(),
-        };
-        TransitionJournal {
-            init_state: InitTransition {
-                init_frontier: frontier(u64::MAX - 3),
-                init_storage_frontier: frontier(7),
-                init_storage_root: vec![0x22; 32],
-                init_storage_index_root: vec![0x33; 32],
-                fingerprint: Fingerprint {
-                    bits_packer: BitPacker::new(1),
-                    bits: vec![u64::MAX; bits],
-                    len: bits * 64,
-                },
-            },
-            current_state: state,
-            transition_image_id: vec![0x44; 32],
-            authorization_image_id: vec![0x55; 32],
-            input_manifest_commitment: vec![0x66; 32],
-            program_commitment: vec![0x77; 32],
-            refuted_trace_commitment: vec![0x88; 32],
-            entrypoint_authorization: EntrypointAuthorization::Established,
-            output_authorization: OutputAuthorization::Established {
-                output_commitment: vec![0x99; 32],
-            },
-            window_is_terminal: true,
-            final_committed_root: Some(vec![0xaa; 32]),
-        }
-    }
-
-    /// The journal's bytes as RISC Zero's guest commits them.
-    fn committed(journal: &TransitionJournal) -> Vec<u8> {
-        risc0_zkvm::serde::to_vec(journal)
-            .unwrap()
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect()
-    }
-
-    #[test]
-    fn a_journal_is_read_as_risc_zero_wrote_it() {
-        // Wherever the window opens, the fields are the journal's own. If
-        // Raster's journal changes shape this fails, and the contract's
-        // `RasterJournal.read` has to change with it.
-        for (ommers, leaf, bits) in [(0, 32, 0), (1, 32, 1), (5, 32, 2), (31, 30, 3), (64, 0, 9)] {
-            let bytes = committed(&journal(ommers, leaf, bits, TransitionState::Finished));
-            assert_eq!(
-                read_fault_journal(&bytes),
-                Some(Some(FaultVerdict {
-                    transition_image_id: [0x44; 32],
-                    authorization_image_id: [0x55; 32],
-                    input_manifest: [0x66; 32],
-                    program: [0x77; 32],
-                    refuted_trace: [0x88; 32],
-                })),
-                "{ommers} ommers, a leaf of {leaf}, {bits} fingerprint words"
-            );
-            // Cut short anywhere before the last field read, it is no journal.
-            let read_to = bytes
-                .windows(32)
-                .position(|window| window == [0x88; 32])
-                .unwrap()
-                + 32;
-            for length in (0..read_to).step_by(4) {
-                assert_eq!(
-                    read_fault_journal(&bytes[..length]),
-                    None,
-                    "cut at {length}"
-                );
-            }
-            assert!(read_fault_journal(&bytes[..read_to]).is_some());
-        }
-        // A window that matched its trace to the end is read as no verdict.
-        let matched = committed(&journal(3, 32, 2, TransitionState::TerminalMatch));
-        assert_eq!(read_fault_journal(&matched), Some(None));
-        // A field that should be a hash and is not.
-        let mut short = journal(3, 32, 2, TransitionState::Finished);
-        short.program_commitment = vec![0x77; 31];
-        assert_eq!(read_fault_journal(&committed(&short)), None);
-    }
 
     #[test]
     fn a_signature_is_65_bytes_and_the_same_each_time() {

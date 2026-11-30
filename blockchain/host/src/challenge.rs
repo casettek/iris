@@ -63,12 +63,6 @@ pub struct ChallengeBuildOptions {
     /// checkpoint it reads being this run's own: prove the fault and wrap
     /// the proof for a contract.
     pub prove_wiring: bool,
-    /// For a posted claim whose defender showed its checkpoint of the stage
-    /// this run first differs at: a directory that holds that checkpoint, in
-    /// a `checkpoint_list.json`, and its input list. Raster's checks are
-    /// given it, held to the claim's hash, in place of a replay of the
-    /// stage.
-    pub shown: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,9 +82,6 @@ pub enum ChallengeBuildOutcome {
         found: String,
         /// The checkpoint it is about and its stage, when it is about one.
         checkpoint: Option<(u32, String)>,
-        /// Whether Raster's check program proves it. An input list nobody can
-        /// read has no proof: a contract voids such a claim by its own rule.
-        provable: bool,
         /// The wrapped proof, when it was asked for.
         proof_path: Option<PathBuf>,
     },
@@ -170,7 +161,7 @@ pub fn build_challenge(options: ChallengeBuildOptions) -> Result<ChallengeBuildR
                 &manifest_path,
                 submission_path,
                 &options.specification_path,
-                Some((&recomputed_list, &recomputed_pipeline_dir)),
+                Some(&recomputed_list),
                 options.prove_wiring,
             )?;
             if let Some(outcome) = fault {
@@ -218,25 +209,10 @@ pub fn build_challenge(options: ChallengeBuildOptions) -> Result<ChallengeBuildR
         );
     }
 
-    // A defender showed the claim's checkpoint of the stage: it is one
-    // anybody can open now, and Raster's checks are given it.
-    if let (Some(submission_path), Some(shown_dir)) = (posted, &options.shown) {
-        let outcome = judge_shown(
-            &manifest_path,
-            submission_path,
-            &options.specification_path,
-            &claimed_input.hashes,
-            (&recomputed_list, &recomputed_pipeline_dir),
-            divergence.checkpoint_index,
-            shown_dir,
-            options.prove_wiring,
-        )?;
-        return Ok(ChallengeBuildResult { outcome });
-    }
-
-    // The challenge states this run's own checkpoint of the stage. Whether
-    // the claim's differs in its program, its inputs or its output is not
-    // known here, and is the claim's defender's to answer.
+    // The challenge states this run's own output hash and execution trace for
+    // the stage. Whether the claim's checkpoint differs in its program, its
+    // canonical input manifest, or its output is settled in one round when the
+    // defender submits a `pipeline_defence` proof.
     let challenge_dir = recomputed_pipeline_dir
         .join("challenge")
         .join(sanitize_stage_name(&divergence.stage));
@@ -306,16 +282,16 @@ pub const WIRING_PROOF_JSON: &str = "wiring_proof.json";
 
 /// Hold a posted claim to the pipeline's structure with Raster's checks, and
 /// say what they find: nothing, or the outcome the build ends in. `own` is
-/// this run's checkpoints and the directory its stages are in, once every
-/// one of them hashes to the claim's: then the claim's checkpoints are
-/// these, and the checks read them. With none, only the claim's header is
-/// read. With `prove`, a fault is proven with Raster's check program and the
-/// wrapped proof is written beside the run's manifest.
+/// this run's checkpoints, once every one of them hashes to the claim's: then
+/// the claim's checkpoints are these, and the checks read them. With none,
+/// only the claim's header is read. With `prove`, a fault is proven with
+/// Raster's check program and the wrapped proof is written beside the run's
+/// manifest.
 fn judge_wiring(
     run_manifest_path: &Path,
     submission_path: &Path,
     specification_path: &Path,
-    own: Option<(&CheckpointList, &Path)>,
+    own: Option<&CheckpointList>,
     prove: bool,
 ) -> Result<Option<ChallengeBuildOutcome>> {
     use crate::wiring::Wiring;
@@ -324,7 +300,7 @@ fn judge_wiring(
         procedure_definition::read_json(submission_path)?;
     let procedure = crate::claim_check::spec_procedure(specification_path, None)?;
     let wiring = match own {
-        Some((list, dir)) => Wiring::read(run_manifest_path, &submission, &procedure, list, dir)?,
+        Some(list) => Wiring::read(run_manifest_path, &submission, &procedure, list)?,
         None => Wiring::read_header(run_manifest_path, &submission, &procedure)?,
     };
     let Some(found) = wiring.first()? else {
@@ -334,80 +310,13 @@ fn judge_wiring(
         return Ok(None);
     };
     let checkpoint = found.checkpoint().and_then(|checkpoint| {
-        let (list, _) = own?;
+        let list = own?;
         Some((
             checkpoint,
             list.checkpoints.get(checkpoint as usize)?.stage.clone(),
         ))
     });
     wiring_outcome(&wiring, found, checkpoint, run_manifest_path, prove).map(Some)
-}
-
-/// Hold the checkpoint a defender showed for stage `index` to the pipeline's
-/// structure, and say what Raster's checks find wrong with it. The claim is
-/// read as a challenger holds it: its hashes, this run's own checkpoints
-/// before the stage, which hash to the claim's, and the one shown.
-#[allow(clippy::too_many_arguments)]
-fn judge_shown(
-    run_manifest_path: &Path,
-    submission_path: &Path,
-    specification_path: &Path,
-    hashes: &[String],
-    own: (&CheckpointList, &Path),
-    index: usize,
-    shown_dir: &Path,
-    prove: bool,
-) -> Result<ChallengeBuildOutcome> {
-    use crate::posted::{stage_dir_name, INPUT_MANIFEST_JSON};
-    use crate::wiring::Wiring;
-
-    let shown_list = procedure_definition::read_checkpoint_list(
-        &shown_dir.join(procedure_definition::CHECKPOINT_LIST_JSON),
-    )?;
-    let shown = shown_list
-        .checkpoints
-        .get(index)
-        .with_context(|| format!("{} holds no checkpoint {index}", shown_dir.display()))?;
-    let list_path = shown_dir
-        .join(stage_dir_name(&shown.stage)?)
-        .join(INPUT_MANIFEST_JSON);
-    let input_list =
-        fs::read(&list_path).with_context(|| format!("failed to read {}", list_path.display()))?;
-    let submission: blockchain_rules::checks::ClaimSubmission =
-        procedure_definition::read_json(submission_path)?;
-    let procedure = crate::claim_check::spec_procedure(specification_path, None)?;
-    let (own_list, own_dir) = own;
-    let mut known: Vec<(u32, &procedure_definition::Checkpoint)> = own_list
-        .checkpoints
-        .iter()
-        .take(index)
-        .enumerate()
-        .map(|(position, checkpoint)| (position as u32, checkpoint))
-        .collect();
-    known.push((index as u32, shown));
-    let wiring = Wiring::read_known(
-        run_manifest_path,
-        &submission,
-        &procedure,
-        hashes,
-        &known,
-        own_dir,
-    )?
-    .with_input_list(index as u32, &input_list);
-    let Some(found) = wiring.stage(index as u32)? else {
-        bail!(
-            "the checkpoint shown for stage {index} (`{}`) is linked as the pipeline links it: \
-             nothing voids the claim on it",
-            shown.stage
-        );
-    };
-    wiring_outcome(
-        &wiring,
-        found,
-        Some((index as u32, shown.stage.clone())),
-        run_manifest_path,
-        prove,
-    )
 }
 
 /// Report what Raster's checks found, and with `prove` prove it with
@@ -428,21 +337,16 @@ fn wiring_outcome(
         }
         None => println!("wiring fault: {found}"),
     }
-    let outcome = |provable, proof_path| {
+    let outcome = |proof_path| {
         Ok(ChallengeBuildOutcome::WiringFault {
             found: found.to_string(),
             checkpoint: checkpoint.clone(),
-            provable,
             proof_path,
         })
     };
-    let Found::Fault { scope, .. } = found.clone() else {
-        // A list nobody can read has no proof: a contract voids the claim by
-        // its own rule.
-        return outcome(false, None);
-    };
+    let Found::Fault { scope, .. } = found.clone();
     if !prove {
-        return outcome(true, None);
+        return outcome(None);
     }
     let started = Instant::now();
     let proven = wiring.prove(scope)?;
@@ -473,7 +377,7 @@ fn wiring_outcome(
         proof_path.display(),
         duration.as_secs_f64()
     );
-    outcome(true, Some(proof_path))
+    outcome(Some(proof_path))
 }
 
 fn challenge_progress(
@@ -1098,7 +1002,6 @@ impl ChallengeBuildOptions {
             input,
             native_output_ids: None,
             prove_wiring: false,
-            shown: None,
         })
     }
 }
@@ -1441,7 +1344,6 @@ mod tests {
             },
             native_output_ids: None,
             prove_wiring: false,
-            shown: None,
         };
         // The claimer's model files are not needed to challenge the claim.
         fs::remove_dir_all(base.join("models/claimers-model")).unwrap();
@@ -1507,7 +1409,6 @@ mod tests {
             },
             native_output_ids: None,
             prove_wiring: false,
-            shown: None,
         };
         let claimed = ClaimedInput {
             hashes_path: base.join("checkpoints.txt"),

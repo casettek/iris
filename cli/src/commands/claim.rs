@@ -352,7 +352,6 @@ pub(crate) fn run(command: ClaimCommand) -> Result<ExitCode> {
             })?;
             println!("checkpoints: {}", audit.checkpoints);
             println!("checkpoints known: {}", audit.known);
-            println!("input lists read: {}", audit.input_lists_read);
             println!("records held to their check: {}", audit.records_held);
             println!("faults: {}", audit.faults.len());
             for fault in &audit.faults {

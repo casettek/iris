@@ -17,11 +17,13 @@ use blockchain_rules::availability::{
 };
 use blockchain_rules::checks::{
     check_header, check_origin, check_procedure_kind, check_stated_records, check_submission,
-    first_unapproved_stage, raster_boundary_mismatch, ChallengeRefusal, CheckpointHashes,
-    ClaimSubmission, ResultInOutput, StageAdmission, StatedInference, SubmittedConsensus,
-    SubmittedRecord, SubmittedResult, CONTRACT_PINS_JSON,
+    first_unapproved_stage, raster_boundary_mismatch, ChallengeRefusal, ChallengeScope,
+    ChallengeSubmission, CheckpointHashes, ClaimSubmission, ResultInOutput, StatedInference,
+    SubmittedConsensus, SubmittedRecord, SubmittedResult, CHALLENGE_SUBMISSION_VERSION,
+    CONTRACT_PINS_JSON,
 };
 use blockchain_rules::registry::{Procedure, Registry};
+use procedure_definition::encoding::parse_hash;
 use procedure_definition::{
     read_checkpoint_list, read_json, read_specification, Checkpoint, CheckpointList, PreparedRun,
     CHECKPOINTS_TXT, CHECKPOINT_LIST_JSON,
@@ -412,31 +414,11 @@ fn check_claim_dir(
         rejection,
     });
 
-    // Every stage's input list can be read: the first that cannot is where
-    // a challenger would point. How the stages are wired is not asked here:
-    // Raster's checks say, of the claim and the pipeline's structure
-    // (`iwebs challenge build`).
+    // Each record a contract takes is from the check the result stage read.
     let input_list = |stage: &str| -> Result<Vec<u8>> {
         let path = dir.join(stage).join("input_manifest.json");
         fs::read(&path).with_context(|| format!("failed to read {}", path.display()))
     };
-    let mut rejection = None;
-    for (stage, checkpoint) in list.checkpoints.iter().enumerate() {
-        let manifest = input_list(&checkpoint.stage)?;
-        if let Some(fault) = hashes
-            .check_readable(stage as u32, checkpoint, &manifest)
-            .map_err(refusal)?
-        {
-            rejection = Some(format!("stage {stage} ({}): {fault}", checkpoint.stage));
-            break;
-        }
-    }
-    lines.push(CheckLine {
-        check: "challenge admission: every stage's input list can be read",
-        rejection,
-    });
-
-    // Each record a contract takes is from the check the result stage read.
     let mut rejection = None;
     let stated = posted
         .records
@@ -535,8 +517,9 @@ pub fn post_challenge(options: ChallengePostOptions) -> Result<ChallengePosted> 
     let procedure = spec_procedure(&options.specification_path, options.pins_path.as_deref())?;
     let claim: ClaimSubmission = read_json(&options.submission_path)?;
     let bundle = blockchain_rules::read_challenge_bundle(&options.challenge_bundle_path)?;
-    // The challenge is of the checkpoint the challenger's own run made of
-    // the stage, with the input list its replay ran on.
+    // The challenge names the first stage whose canonical checkpoint hash
+    // differs from the challenger's honest run, giving only its claimed output
+    // (`O'`) and execution trace header (`H_C`) plus the posted trace body.
     let divergence: procedure_definition::Divergence = read_json(&bundle.divergence_path)?;
     let own = divergence.recomputed.as_ref().with_context(|| {
         format!(
@@ -545,9 +528,6 @@ pub fn post_challenge(options: ChallengePostOptions) -> Result<ChallengePosted> 
             bundle.stage
         )
     })?;
-    let replay: blockchain_rules::ReplayPackage = read_json(&bundle.replay_package_path)?;
-    let input_manifest = fs::read(&replay.input_manifest_path)
-        .with_context(|| format!("failed to read {}", replay.input_manifest_path.display()))?;
     let layer = crate::posting::open_layer(options.da_dir.as_deref())?;
     let layer = layer.as_ref();
     let challenger = options
@@ -562,7 +542,6 @@ pub fn post_challenge(options: ChallengePostOptions) -> Result<ChallengePosted> 
         &claim.checkpoints_root,
         u32::try_from(divergence.checkpoint_index).context("the stage's position")?,
         own,
-        &input_manifest,
         options
             .commitment_path
             .as_deref()
@@ -593,52 +572,67 @@ pub fn post_challenge(options: ChallengePostOptions) -> Result<ChallengePosted> 
     })
 }
 
-/// A challenge, attributed to `challenger`, of stage `stage` of the claim
-/// whose list has the root `checkpoints_root`: the Raster stage challenge
-/// built from the challenger's own checkpoint of the stage and its run of it
-/// (its trace commitment at `commit_path`), with the input list that
-/// checkpoint commits to and the trace body posted.
+/// A stage challenge, attributed to `challenger`, of stage `stage` of the claim
+/// whose list has the root `checkpoints_root`: only the challenger's claimed
+/// output hash (`own.output_sha256`), the execution trace header from
+/// `commit_path`, and the posted trace body.
 pub fn challenge_submission(
     checkpoints_root: &str,
     stage: u32,
     own: &Checkpoint,
-    input_manifest: &[u8],
     commit_path: &Path,
     challenger: &str,
     layer: &dyn crate::posting::PostingLayer,
-) -> Result<blockchain_rules::checks::ChallengeSubmission> {
+) -> Result<ChallengeSubmission> {
     let commitment = raster_prover::commitment_file::CommitmentFile::read_memory(commit_path)
         .with_context(|| format!("{} is not a Raster trace commitment", commit_path.display()))?;
-    let challenge =
-        blockchain_rules::checks::stage_challenge(own, commitment.header(), &own.output_sha256)
-            .context("the checkpoint is not one a dispute can be built from")?;
-    let input_manifest = String::from_utf8(input_manifest.to_vec())
-        .context("the checkpoint's input list is not text")?;
+    let trace_header = commitment.header();
     // The body a defender reads: the commitment in the encoding Raster's
-    // admission decodes.
+    // fault audit decodes.
     let body = postcard::to_allocvec(&commitment.into_memory())
         .context("the trace commitment does not encode")?;
-    Ok(blockchain_rules::checks::ChallengeSubmission {
-        version: blockchain_rules::checks::CHALLENGE_SUBMISSION_VERSION,
+    Ok(ChallengeSubmission {
+        version: CHALLENGE_SUBMISSION_VERSION,
         challenger: challenger.to_string(),
         checkpoints_root: checkpoints_root.to_string(),
+        scope: ChallengeScope::Stage,
         stage,
-        challenge,
-        input_manifest,
+        claimed_output: own.output_sha256.clone(),
+        trace_header: Some(trace_header),
         availability: crate::posting::post_trace_body(layer, challenger, body)
             .context("posting the trace body")?,
     })
 }
 
-/// The checks a contract makes when a challenge arrives: it gives a
-/// checkpoint of its own for a stage of the claim, which is not the one the
-/// claim lists there, names an approved program and commits to an input list
-/// a proof can be made of, it is admitted on its own bytes, and its trace
-/// body is posted for the whole time a defender has to answer.
+/// A pipeline-scope challenge disputing the claim's header (layout, stage
+/// count, or result). Carries no trace header or blobs.
+pub fn pipeline_challenge_submission(
+    checkpoints_root: &str,
+    challenger: &str,
+) -> ChallengeSubmission {
+    ChallengeSubmission {
+        version: CHALLENGE_SUBMISSION_VERSION,
+        challenger: challenger.to_string(),
+        checkpoints_root: checkpoints_root.to_string(),
+        scope: ChallengeScope::Pipeline,
+        stage: 0,
+        claimed_output: String::new(),
+        trace_header: None,
+        availability: Vec::new(),
+    }
+}
+
+/// The checks a contract makes when a challenge arrives (`IwebsChallenge.admit`):
+/// - For `ChallengeScope::Stage`: the stage index is in bounds, `claimed_output`
+///   is a non-zero 32-byte hash, the trace commitment header satisfies the
+///   protocol shape rules, and the trace body is posted for the fault-proof
+///   period.
+/// - For `ChallengeScope::Pipeline`: the challenge names the claim's checkpoint
+///   list (nothing else is required upfront).
 pub fn check_challenge(
-    procedure: &Procedure,
+    _procedure: &Procedure,
     claim_submission_path: &Path,
-    submission: &blockchain_rules::checks::ChallengeSubmission,
+    submission: &ChallengeSubmission,
     layer: &dyn AvailabilityLayer,
     submitted_at: u64,
 ) -> Result<ClaimCheckReport> {
@@ -661,52 +655,53 @@ pub fn check_challenge(
             )
         }),
     });
-    let own = submission.checkpoint();
-    lines.push(CheckLine {
-        check: "challenge: states a checkpoint of its own for the stage",
-        rejection: own.is_none().then(|| {
-            String::from("the challenge's pipeline commitment is not one stage's checkpoint")
-        }),
-    });
-    let admission = match (&hashes, &own) {
-        (Some(hashes), Some(own)) => Some(hashes.admit_challenge(
-            &procedure.programs,
-            submission.stage,
-            own,
-            submission.input_manifest.as_bytes(),
-        )),
-        _ => None,
-    };
-    lines.push(CheckLine {
-        check: "challenge admission: another checkpoint than the claim's, of an approved \
-                program, with an input list a proof can be made of",
-        rejection: match admission {
-            Some(Ok(StageAdmission::Disputed { .. })) => None,
-            Some(Ok(StageAdmission::UnapprovedProgram { program_commitment })) => Some(format!(
-                "the checkpoint names program {program_commitment}, which is not approved"
-            )),
-            Some(Err(refusal)) => Some(refusal.to_string()),
-            None => Some(String::from("there is no checkpoint to admit")),
-        },
-    });
-    lines.push(CheckLine {
-        check: "challenge: admitted on its own bytes",
-        rejection: crate::stage_challenge::verify_challenge(&submission.challenge).err(),
-    });
-    lines.push(CheckLine {
-        check:
-            "challenge: trace body posted, proven and retrievable through the fault-proof period",
-        rejection: blockchain_rules::availability::check_challenge_availability(
-            layer,
-            AvailabilityParameters::default(),
-            &submission.availability,
-            &submission.challenger,
-            &submission.trace_header_digest(),
-            submitted_at,
-        )
-        .err()
-        .map(|rejection| rejection.to_string()),
-    });
+
+    match submission.scope {
+        ChallengeScope::Pipeline => {}
+        ChallengeScope::Stage => {
+            lines.push(CheckLine {
+                check: "challenge admission: stage in bounds of the claim's checkpoint list",
+                rejection: hashes
+                    .as_ref()
+                    .and_then(|hashes| hashes.listed_hash(submission.stage).err())
+                    .map(|refusal| refusal.to_string()),
+            });
+            let valid_output =
+                parse_hash(&submission.claimed_output).is_some_and(|hash| hash != [0; 32]);
+            lines.push(CheckLine {
+                check: "challenge admission: non-zero claimed output hash",
+                rejection: (!valid_output)
+                    .then(|| String::from("the stage challenge names no non-zero claimed output")),
+            });
+            lines.push(CheckLine {
+                check: "challenge: admitted on its own bytes",
+                rejection: match &submission.trace_header {
+                    Some(header) => crate::stage_challenge::verify_trace_header(header).err(),
+                    None => Some(String::from(
+                        "the stage challenge carries no trace commitment header",
+                    )),
+                },
+            });
+            lines.push(CheckLine {
+                check: "challenge: trace body posted, proven and retrievable through the fault-proof period",
+                rejection: match submission.trace_header_digest() {
+                    Some(digest) => blockchain_rules::availability::check_challenge_availability(
+                        layer,
+                        AvailabilityParameters::default(),
+                        &submission.availability,
+                        &submission.challenger,
+                        &digest,
+                        submitted_at,
+                    )
+                    .err()
+                    .map(|rejection| rejection.to_string()),
+                    None => Some(String::from(
+                        "the stage challenge carries no trace commitment header",
+                    )),
+                },
+            });
+        }
+    }
     Ok(ClaimCheckReport { lines })
 }
 

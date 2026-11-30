@@ -143,49 +143,25 @@ pub fn challenge(
     send(node, &call, outcome)
 }
 
-/// Answer a challenge with a fault proof. `expected_rejection` is what IWEBS
-/// expects the contract to say of the proof's journal.
-pub fn fault_proof(
+/// Answer a challenge with a wrapped `pipeline_defence` proof.
+/// `expected_rejection` is what IWEBS expects the contract to say of the
+/// proof's journal.
+pub fn defence(
     node: &Node,
+    specification: &Path,
     claim_submission: &Path,
     challenge: &Path,
     receipt: &Path,
 ) -> Result<Value> {
-    let call = crate::blockchain::evm::fault_proof_call(challenge, claim_submission, receipt)?;
+    let call = crate::blockchain::evm::defence_call(
+        challenge,
+        claim_submission,
+        &crate::claim_check::spec_procedure(specification, None)?,
+        receipt,
+    )?;
     let outcome = json!({
         "challenge": call["challenge"],
-        "expected_rejection": call["rejection"],
-    });
-    send(node, &call, outcome)
-}
-
-/// Dismiss a challenge with no fault proof of its trace: by a linking proof
-/// when `receipt` is one, and otherwise by showing the claim's own
-/// checkpoint. `expected_rejection` is what IWEBS expects the contract to
-/// say of it.
-pub fn dismissal(
-    node: &Node,
-    specification: Option<&Path>,
-    claim_submission: &Path,
-    challenge: &Path,
-    receipt: Option<&Path>,
-) -> Result<Value> {
-    let call = match receipt {
-        Some(receipt) => {
-            let specification =
-                specification.context("a linking proof's call needs --specification")?;
-            crate::blockchain::evm::linking_dismissal_call(
-                challenge,
-                claim_submission,
-                &crate::claim_check::spec_procedure(specification, None)?,
-                receipt,
-            )?
-        }
-        None => crate::blockchain::evm::showing_dismissal_call(challenge, claim_submission)?,
-    };
-    let outcome = json!({
-        "challenge": call["challenge"],
-        "way": call["way"],
+        "reason": call["reason"],
         "expected_rejection": call["rejection"],
     });
     send(node, &call, outcome)

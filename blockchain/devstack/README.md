@@ -156,86 +156,61 @@ what a contract is given and what it reads from the journal. To have such a
 claim, make the lie with `iwebs test corrupt-claim --submission ... --fault
 stages`, then post and submit it as above.
 
-The audit runs nothing: it asks what a contract judges itself (that every
-stage's input list can be read, and that each record is read from the check
-the result stage read) and whether a proof is of this claim, and prints each
-fault with the number of the call that shows it. `--fault unreadable` and
-`--fault read-check --stage <an earlier stage of the last check>` make the two
-lies it finds, and `voidClaim` is shown each with no proof.
+The audit runs nothing: it asks what a contract judges itself (that each
+record is read from the check the result stage read) and whether a wiring
+proof is of this claim, and prints each fault with the number of the call that
+shows it. `--fault read-check --stage <an earlier stage of the last check>`
+makes the short-stage lie it finds, and `voidClaim` is shown it with no proof.
 
-## Challenge a stage, and dismiss a challenge
+## Challenge a stage, and defend in one round
 
 Every other lie is in one checkpoint, and a challenger sees only that its
-hash is not its own. `challenge build --submission` replays the stage and
-builds a challenge of its own checkpoint of it, which `challenge post` and
-`test devstack submit challenge` take to the contract as above. Make such a
-claim with `iwebs test corrupt-claim --submission ...` and one of:
+canonical hash is not its own. `challenge build --submission` replays the stage
+and builds a challenge with only its claimed output hash and execution trace
+header (plus the posted trace body), which `challenge post` and `test devstack
+submit challenge` take to the contract as above. Make such a claim with `iwebs
+test corrupt-claim --submission ...` and one of:
 
 - `--fault output` (the default): another output for a stage.
 - `--fault verdict --stage <the last check>`, on a claim built with claimed
   ids that are not the model's (`claim build --output-ids`): its record
   stated valid.
-- `--fault program`, `--fault input` or `--fault arrangement [--input
-  <name>]`: a stage linked otherwise than the pipeline links it. The last
-  gives a stage a value every challenger holds in a place the pipeline does
-  not give it, such as another layer's weights. Each keeps the honest output.
+- `--fault program`, `--fault input`, `--fault arrangement [--input <name>]`,
+  or `--fault unreadable`: a stage whose program or canonical input manifest
+  disagrees with the pipeline.
 
-Whoever defends the claim then says what dismisses the challenge:
+Whoever defends the claim answers the challenge in one round with a wrapped
+Groth16 proof of Raster's `pipeline_defence` guest (`defendChallenge`):
 
 ```bash
+# For an execution dispute (O' != C_i.output_sha256), first build fault.receipt
+# with `iwebs fault prove`, then compose it into the defence proof:
 iwebs challenge answer --specification specification.toml \
-  --submission <dir>/claim_submission.json --challenge <dir>/challenge_submission.json --prove
-iwebs test devstack submit dismissal --specification specification.toml \
   --submission <dir>/claim_submission.json --challenge <dir>/challenge_submission.json \
-  [--receipt <answer>/linking_proof.bin]
+  [--window-proof <fault.receipt>] --prove --out <dir>/answer
+iwebs test devstack submit defence --specification specification.toml \
+  --submission <dir>/claim_submission.json --challenge <dir>/challenge_submission.json \
+  --receipt <dir>/answer/defence_proof.bin
 ```
 
-For the first two lies the answer is a fault proof of an honest trace, which
-does not exist, so the challenge stands. For a linking lie the claim's
-checkpoint has the challenger's outputs, so the answer is `showing`, and the
-dismissal with no `--receipt` shows it. The checkpoint is then one anyone can
-open, and the challenger proves it linked wrongly and voids the claim:
+For a lying claim, either canonical consistency fails for the stage (`answer:
+cannot defend`) or the defender would have to refute an honest execution trace
+(impossible), so the challenge stands unrefuted. For a false challenge against
+an honest claim, `pipeline_defence` proves canonical consistency of the claim's
+stage together with either `Refuted`, `Mislabelled`, or (if the challenger
+claimed the honest output) `Consistent` + the opened checkpoint.
 
-```bash
-iwebs challenge build --specification specification.toml \
-  --submission fetched/claim_submission.json --shown <the claim's directory> --prove-wiring
-iwebs claim audit --submission fetched/claim_submission.json \
-  --specification specification.toml --wiring-proof <wiring_proof.bin> --calls calls.json
-iwebs test devstack submit fault --calls calls.json --call <n>
-```
+`iwebs evm defence --receipt <defence_proof.bin>` alone prints what a contract
+is given and what it reads from the defence journal.
 
-To have a challenge an honest claim's defender dismisses, make one with
-`iwebs test lying-challenge --submission <claim_submission.json> --stage
-<stage> --commitment <commit.bin> --challenger 0x... --out <file>`. With
-`--from-claim <a lying claim's directory>` it gives that claim's wrongly
-linked checkpoint, and `challenge answer --prove` makes the linking proof
-that dismisses it. Without it, it gives the claim's own checkpoint under
-another label, which a showing dismisses.
+The claims contract is deployed with the ids of Raster's proof programs as the
+IWEBS binary names them (`iwebs evm proof-programs`), so `deploy.sh` needs a
+built IWEBS, and a deployment made before a Raster update refuses proofs made
+after it. Deploy again.
 
-## Answer a challenge with a fault proof
-
-A challenge is shown false with a Raster fault proof of its trace, as `iwebs
-fault prove` writes it:
-
-```bash
-iwebs test devstack submit fault-proof --submission <claim_submission.json> \
-  --challenge <challenge_submission.json> --receipt <fault.receipt>
-```
-
-The contract verifies the Groth16 proof with RISC Zero's verifier and checks
-that it is about that challenge: its trace, and the disputed checkpoint's
-program and inputs. `iwebs evm fault-proof --receipt <fault.receipt>` alone
-prints what a contract is given and what it reads from the journal.
-
-The claims contract is deployed with the ids of Raster's proof programs as
-the IWEBS binary names them (`iwebs evm proof-programs`), so `deploy.sh` needs
-a built IWEBS, and a deployment made before a Raster update refuses proofs
-made after it. Deploy again.
-
-`just contracts-test` runs the contract's own test of this on a real proof
-kept in `blockchain/contracts/test/fault_proof.json`, and of `voidClaim` on a
-real wiring proof kept in `wiring_proof.json` beside it. It needs Docker and
-no blockchain.
+`just contracts-test` runs the contract's own Foundry tests (`WiringProof.t.sol`,
+`DefenceProof.t.sol`, `InputManifest.t.sol`), including real Groth16
+verification through `RasterVerifier`. It needs Docker and no blockchain.
 
 ## Check the contracts against IWEBS
 

@@ -44,13 +44,11 @@ program() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" <<< "$programs" | head -
 transition=$(program transition_image_id)
 authorization=$(program authorization_image_id)
 check=$(program pipeline_check_image_id)
+defence=$(program pipeline_defence_image_id)
 
 oracle=$(deploy DataRootOracle "$IWEBS_SENDER_ADDRESS")
 registry=$(deploy IwebsRegistry "$IWEBS_SENDER_ADDRESS")
 verifier=$(deploy RasterVerifier)
-# The claims contract calls these four as deployed libraries: its own code
-# is near the size a contract may be. The last holds the challenge and the
-# ways to dismiss one, and calls the first three itself.
 manifest=$(deploy InputManifest)
 journal=$(deploy RasterJournal)
 header=$(deploy RasterClaim)
@@ -69,7 +67,7 @@ challenge=$(deploy IwebsChallenge)
 link+=(--libraries "src/IwebsChallenge.sol:IwebsChallenge:$challenge")
 claims=$(deploy IwebsClaims "$registry" "$oracle" "$IWEBS_ATTESTER_ADDRESS" \
   "$IWEBS_RETENTION_SECS" "$IWEBS_CHALLENGE_PERIOD_SECS" "$IWEBS_FAULT_PROOF_PERIOD_SECS" \
-  "$verifier" "$transition" "$authorization" "$check")
+  "$verifier" "$transition" "$authorization" "$check" "$defence")
 [ -n "$oracle" ] && [ -n "$registry" ] && [ -n "$verifier" ] && [ -n "$claims" ] || {
   echo "a contract did not deploy" >&2
   exit 1
@@ -92,6 +90,7 @@ done > "$errors"
   --set "transition_image_id=$transition" \
   --set "authorization_image_id=$authorization" \
   --set "pipeline_check_image_id=$check" \
+  --set "pipeline_defence_image_id=$defence" \
   --set "relayer=$IWEBS_SENDER_ADDRESS" \
   --set "owner=$IWEBS_SENDER_ADDRESS" \
   --set "attester=$IWEBS_ATTESTER_ADDRESS" \

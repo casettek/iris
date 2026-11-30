@@ -215,11 +215,11 @@ struct Claim {
 
 // --- a challenge: `blockchain_rules::checks::ChallengeSubmission` ---
 
-// `procedure_definition::checkpoint::Checkpoint`, as Raster commits to one:
-// the stage's name, its program, the hash of its input list, and its output's
-// two commitments.
+// `procedure_definition::checkpoint::Checkpoint`, as Raster's canonical leaf
+// commits to one: its program, the hash of its canonical input manifest, and
+// its output's two commitments. The stage name is a display label only and is
+// not hashed.
 struct Checkpoint {
-    string stage;
     bytes32 program;
     bytes32 inputCommitment;
     bytes32 outputCommitment;
@@ -227,7 +227,7 @@ struct Checkpoint {
 }
 
 // The header of a Raster trace commitment:
-// `raster_core::transition::TraceCommitmentHeader`. A challenge gives it
+// `raster_core::transition::TraceCommitmentHeader`. A stage challenge gives it
 // whole, so that a contract can hold its shape to the protocol's and make the
 // digest the posted trace body is found by.
 struct TraceHeader {
@@ -239,18 +239,30 @@ struct TraceHeader {
     bytes32 revealedTailRoots;
 }
 
-// A challenge of one stage of a claim. `claimed` is the hash the claim has at
-// that stage, opened with `path`. `checkpoint` is the challenger's own of the
-// stage, which a claim's defender has to refute, and `manifest` the bytes of
-// the input list it commits to.
+// What a challenge disputes: one stage of the claim, or the pipeline header
+// as a whole (layout, stage count, or result).
+enum ChallengeScope {
+    Stage,
+    Pipeline
+}
+
+// A non-interactive challenge of a claim.
+//
+// For `ChallengeScope.Stage`: `claimed` is the hash the claim has at `stage`,
+// opened with `path`; `claimedOutput` is the hash of the challenger's own
+// honest run's output (`O'`); `header` is the trace commitment header of that
+// run (`H_C`), with its trace body posted in `availability`.
+//
+// For `ChallengeScope.Pipeline`: disputes the pipeline layout or result as a
+// whole; the stage/trace fields are zero and `availability` is empty.
 struct Challenge {
     bytes32 claimId;
     address challenger;
+    ChallengeScope scope;
     uint32 stage;
-    Checkpoint checkpoint;
     bytes32 claimed;
     bytes32[] path;
-    bytes manifest;
+    bytes32 claimedOutput;
     TraceHeader header;
     PostedBlob[] availability;
 }
@@ -265,36 +277,24 @@ struct Accepted {
     bytes32 checkpointsRoot;
     uint64 submittedAt;
     // Raster's claim digest: the hash of the header made of the claim,
-    // which a wiring proof names.
+    // which a wiring proof or defence proof names.
     bytes32 claimDigest;
     // The digest of the records the claim stated.
     bytes32 statedDigest;
-    // The Keccak-256 of that header up to its last field, the checkpoints
-    // root: what the header of the claim with one checkpoint swapped starts
-    // with too.
-    bytes32 headerStart;
 }
 
 // A challenge a contract admitted.
 struct Admitted {
     bytes32 claimId;
     address challenger;
+    ChallengeScope scope;
     uint32 stage;
     bytes32 traceHeaderDigest;
-    // The hash of the output the challenger's checkpoint states.
+    // The hash of the output the challenger states for a stage challenge.
     bytes32 claimedOutput;
     uint64 challengedAt;
-    // The challenger's checkpoint's program and inputs: what a fault proof
-    // of its trace has to be about.
-    bytes32 program;
-    bytes32 inputCommitment;
-    // When the challenge was dismissed, or zero.
+    // When the challenge was refuted by a verified defence, or zero.
     uint64 dismissedAt;
-    // The challenger's checkpoint's output commitment.
-    bytes32 outputCommitment;
-    // The root of the claim's checkpoints with the challenger's in the
-    // stage's place: what a linking proof's header ends in.
-    bytes32 swappedRoot;
 }
 
 // --- a fault a challenger shows, with no replay ---
@@ -304,13 +304,10 @@ struct Admitted {
 enum ClaimFault {
     None,
     // A proof of Raster's check program states a fault of the claim's
-    // wiring: a stage ran another program, loaded an input from somewhere
-    // other than the structure says, the stage list is not the pipeline's,
-    // or the result is not the result stage's output.
+    // wiring: a stage ran another program, its input manifest does not match
+    // the canonical manifest of its expected inputs, the stage list is not
+    // the pipeline's, or the result is not the result stage's output.
     Wiring,
-    // A stage's committed input list cannot be read one way only. Raster's
-    // proofs begin from reading it, so nothing can be proven of such a stage.
-    UnreadableInputs,
     // The check the claim's records name for an input of its result stage
     // is not the stage whose output the result stage loaded.
     NotTheReadCheck
@@ -323,9 +320,6 @@ enum ClaimFault {
 // wrote it, and `seal` the Groth16 seal over it as RISC Zero's verifier takes
 // it.
 //
-// `UnreadableInputs`: `checkpoint` is the claim's own at `stage`, opened with
-// `path`, and `manifest` the bytes of the input list it commits to.
-//
 // `NotTheReadCheck`: `stated` is the records the claim stated, `checkpoint`
 // the claim's last, opened with `path`, `manifest` its input list, `input`
 // the input of it a record is read through, and `producer` the checkpoint the
@@ -335,7 +329,6 @@ struct ShownFault {
     ClaimFault fault;
     bytes journal;
     bytes seal;
-    uint32 stage;
     Checkpoint checkpoint;
     bytes32[] path;
     bytes manifest;
@@ -345,41 +338,19 @@ struct ShownFault {
     bytes32[] producerPath;
 }
 
-/// A Raster fault proof of a challenger's trace: the journal of Raster's
-/// transition program as RISC Zero wrote it, and the Groth16 seal over it as
-/// RISC Zero's verifier takes it (the verifier's selector, then the proof).
-struct FaultProof {
+// A defence answering an admitted challenge with Raster's `pipeline_defence`
+// guest: `journal` is its `DefenceJournal` as RISC Zero wrote it, and `seal`
+// the Groth16 seal over it.
+//
+// For a `Stage` challenge dismissed with `DefenceReason.Consistent` (when a
+// malicious challenger submitted the claim's own output on a consistent
+// stage), `checkpoint` and `path` open the claim's checkpoint at `stage` so
+// the contract can confirm `checkpoint.outputSha256 == challenge.claimedOutput`.
+// Otherwise `checkpoint` and `path` are empty and ignored.
+struct Defence {
     bytes32 challengeId;
     bytes journal;
     bytes seal;
-}
-
-// How a challenge is dismissed with no fault proof of its trace:
-// `blockchain_rules::checks::Dismissal`.
-enum DismissalWay {
-    // A proof of Raster's check program that the challenger's checkpoint ran
-    // another program than the stage's or loaded a wrong input.
-    Linking,
-    // The claim's own checkpoint of the stage, which has the challenger's
-    // outputs.
-    Showing
-}
-
-// A dismissal: which way, and what shows it. The fields a way does not use
-// are left empty and are not read.
-//
-// `Linking`: `journal` and `seal` are a proof of Raster's check program, and
-// `headerStart` the claim's header up to its checkpoints root.
-//
-// `Showing`: `checkpoint` is the claim's own at the challenged stage, opened
-// with `path`, and `manifest` the bytes of the input list it commits to.
-struct Dismissal {
-    bytes32 challengeId;
-    DismissalWay way;
-    bytes journal;
-    bytes seal;
-    bytes headerStart;
     Checkpoint checkpoint;
     bytes32[] path;
-    bytes manifest;
 }

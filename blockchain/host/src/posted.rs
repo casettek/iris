@@ -185,7 +185,10 @@ pub fn fetch_claim(options: FetchClaimOptions) -> Result<FetchedClaim> {
     let case_path = crate::run_inputs::write_case(run, &out)?;
 
     let hashes_path = out.join(CHECKPOINTS_TXT);
-    fs::write(&hashes_path, &package.hashes)
+    let hashes_txt = package
+        .to_checkpoints_txt()
+        .map_err(|fault| anyhow::anyhow!("malformed checkpoint hashes: {fault}"))?;
+    fs::write(&hashes_path, hashes_txt)
         .with_context(|| format!("failed to write {}", hashes_path.display()))?;
     let submission_path = out.join(CLAIM_SUBMISSION_JSON);
     write_json(&submission_path, &submission)?;
@@ -225,7 +228,9 @@ pub fn fetch_challenge(options: FetchChallengeOptions) -> Result<FetchedChalleng
         "{} names no posted data: the challenge was not posted",
         options.challenge_path.display()
     );
-    let wanted = submission.trace_header_digest();
+    let wanted = submission
+        .trace_header_digest()
+        .context("a pipeline challenge carries no trace body to fetch")?;
     let layer = open_layer(options.da_dir.as_deref())?;
     for (index, posted) in submission.availability.iter().enumerate() {
         let bytes = layer

@@ -40,7 +40,7 @@ use crate::checks::{is_address, ClaimSubmission, ResultInOutput, SubmittedRecord
 use procedure_definition::checkpoint::{checkpoint_hash, checkpoints_root, Checkpoint};
 
 /// The first bytes of every blob IWEBS posts.
-pub const BLOB_MAGIC: &[u8] = b"iris/blob/v5\n";
+pub const BLOB_MAGIC: &[u8] = b"iris/blob/v6\n";
 /// A Celestia namespace: one version byte and 28 bytes of id.
 /// Blockchain-specific: the size is Celestia's.
 pub const NAMESPACE_BYTES: usize = 29;
@@ -268,18 +268,11 @@ pub fn posted_inputs_digest(commitments: &[String]) -> Option<String> {
     Some(hex::encode(hasher.finalize()))
 }
 
-/// The hashes of a claim's checkpoints, one for each stage, in order.
-///
-/// A claim posts these and none of its checkpoints or their input lists. A
-/// challenger runs the pipeline on the claim's posted inputs, which makes
-/// every checkpoint and every input list, and compares hashes: where one is
-/// its own the claim's checkpoint is its own, and where one is not it
-/// challenges the stage with its own checkpoint
-/// ([`crate::checks::CheckpointHashes::admit_challenge`]). The hashes also
-/// give the path that opens any one of them under the claim's root.
+/// The canonical hashes of a claim's checkpoints, 32 raw bytes per stage,
+/// concatenated in order (`32 * stage_count` bytes).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointPackage {
-    /// The claim's `checkpoints.txt`, exactly.
+    /// Raw 32-byte canonical checkpoint leaf hashes, concatenated in order.
     pub hashes: Vec<u8>,
 }
 
@@ -397,12 +390,47 @@ impl Blob {
 }
 
 impl CheckpointPackage {
-    /// The hashes, one a line.
-    fn lines(&self) -> Result<Vec<String>, BlobFault> {
-        let hashes = std::str::from_utf8(&self.hashes).map_err(|_| {
+    /// Pack lowercase hex hashes (one per stage) into raw 32-byte chunks.
+    pub fn from_hex_lines(checkpoints_txt: &[u8]) -> Result<Self, BlobFault> {
+        let text = std::str::from_utf8(checkpoints_txt).map_err(|_| {
             BlobFault::MalformedCheckpoints(String::from("the hashes are not text"))
         })?;
-        Ok(hashes.lines().map(String::from).collect())
+        let mut hashes = Vec::new();
+        for line in text.lines() {
+            let bytes = hex::decode(line.trim())
+                .map_err(|_| BlobFault::MalformedCheckpoints(String::from("a hash is not hex")))?;
+            if bytes.len() != 32 {
+                return Err(BlobFault::MalformedCheckpoints(String::from(
+                    "a hash is not 32 bytes",
+                )));
+            }
+            hashes.extend_from_slice(&bytes);
+        }
+        if hashes.is_empty() {
+            return Err(BlobFault::MalformedCheckpoints(String::from(
+                "there are no checkpoint hashes",
+            )));
+        }
+        Ok(Self { hashes })
+    }
+
+    /// The hashes as lowercase hex strings, one per stage.
+    pub fn lines(&self) -> Result<Vec<String>, BlobFault> {
+        if self.hashes.is_empty() || self.hashes.len() % 32 != 0 {
+            return Err(BlobFault::MalformedCheckpoints(String::from(
+                "the hashes are not a non-empty list of 32-byte digests",
+            )));
+        }
+        Ok(self.hashes.chunks_exact(32).map(hex::encode).collect())
+    }
+
+    /// Format the packed hashes as `checkpoints.txt` (one 64-hex line per stage).
+    pub fn to_checkpoints_txt(&self) -> Result<Vec<u8>, BlobFault> {
+        let mut text = self.lines()?.join("\n");
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        Ok(text.into_bytes())
     }
 
     /// What the outputs of this claim's last stage and of the checks it read
@@ -463,10 +491,12 @@ impl CheckpointPackage {
         })
     }
 
-    /// The root of the hashes, when they are one 32-byte hash a line.
+    /// The root of the hashes, when they are a non-empty list of 32-byte digests.
     pub fn check(&self) -> Result<String, BlobFault> {
         checkpoints_root(&self.lines()?).map_err(|_| {
-            BlobFault::MalformedCheckpoints(String::from("the hashes are not one hash per line"))
+            BlobFault::MalformedCheckpoints(String::from(
+                "the hashes are not a non-empty list of 32-byte digests",
+            ))
         })
     }
 }
@@ -783,7 +813,7 @@ mod tests {
 
     fn package() -> CheckpointPackage {
         CheckpointPackage {
-            hashes: format!("{}\n", "5a".repeat(32)).into_bytes(),
+            hashes: vec![0x5a; 32],
         }
     }
 
@@ -813,14 +843,7 @@ mod tests {
     #[test]
     fn a_blob_states_the_commitments_it_holds_and_who_it_is_for() {
         let package = package();
-        let root = checkpoints_root(
-            &std::str::from_utf8(&package.hashes)
-                .unwrap()
-                .lines()
-                .map(String::from)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
+        let root = checkpoints_root(&package.lines().unwrap()).unwrap();
         let posted = blob(vec![
             BlobEntry::Checkpoints(package.clone()),
             BlobEntry::TraceBody { bytes: vec![7] },
@@ -843,13 +866,13 @@ mod tests {
             Err(BlobFault::NoSubmitter)
         );
 
-        // Hashes that are not one 32-byte hash a line are no checkpoint
-        // list, and other hashes are another list.
+        // Hashes that are not a non-empty list of 32-byte digests are no
+        // checkpoint list, and other hashes are another list.
         let mut not_hashes = package.clone();
-        not_hashes.hashes = b"not hashes\n".to_vec();
+        not_hashes.hashes = b"not hashes".to_vec();
         assert!(not_hashes.check().is_err());
         let mut other_hashes = package;
-        other_hashes.hashes = format!("{}\n", "00".repeat(32)).into_bytes();
+        other_hashes.hashes = vec![0x00; 32];
         assert_ne!(other_hashes.check().unwrap(), contents.checkpoint_lists[0]);
     }
 
@@ -946,9 +969,7 @@ mod tests {
             ],
         };
         let hashes = checkpoint_hashes(&list).unwrap().join("\n") + "\n";
-        let package = CheckpointPackage {
-            hashes: hashes.into_bytes(),
-        };
+        let package = CheckpointPackage::from_hex_lines(hashes.as_bytes()).unwrap();
         let posted = blob(vec![BlobEntry::Checkpoints(package)]);
         let given = |checkpoint: u32, bytes: &[u8]| WitnessedOutput {
             checkpoint,

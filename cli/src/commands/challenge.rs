@@ -112,9 +112,14 @@ pub(crate) struct ChallengeAnswerArgs {
     #[arg(long)]
     pins: Option<PathBuf>,
 
-    /// When the challenger's checkpoint is linked wrongly, prove it with
-    /// Raster's check program and wrap the proof for a contract. Needs a
-    /// prover and Docker.
+    /// For a stage execution dispute (`O' != C_i.output_sha256`): the
+    /// transition window receipt (`fault.receipt`) from `iwebs fault prove` to
+    /// compose into the `pipeline_defence` proof.
+    #[arg(long = "window-proof")]
+    window_proof: Option<PathBuf>,
+
+    /// Prove the defence with Raster's `pipeline_defence` guest and wrap the
+    /// proof for a contract. Needs a prover and Docker.
     #[arg(long)]
     prove: bool,
 
@@ -137,10 +142,9 @@ pub(crate) enum ChallengeCommand {
     /// Make the checks a contract would make on a challenge's submission as
     /// it is. Nothing is posted.
     Check(ChallengeCheckArgs),
-    /// For whoever defends a claim: say which way dismisses a challenge of
-    /// it, from the claim's own checkpoint of the stage and the
-    /// challenger's, and make the proof that the challenger's is linked
-    /// wrongly when it is.
+    /// For whoever defends a claim: determine how to answer a challenge and,
+    /// with `--prove`, build the wrapped `pipeline_defence` proof for
+    /// `defendChallenge`.
     Answer(ChallengeAnswerArgs),
 }
 
@@ -181,17 +185,9 @@ pub(crate) struct ChallengeBuildArgs {
 
     /// With `--submission`: when Raster's checks find a fault of the claim
     /// in what you hold of it, prove it with Raster's check program and wrap
-    /// the proof for a contract. That is its header, and with `--shown` the
-    /// checkpoint a defender showed. Needs a prover and Docker.
+    /// the proof for a contract. Needs a prover and Docker.
     #[arg(long = "prove-wiring", requires = "submission")]
     prove_wiring: bool,
-
-    /// With `--submission`: a directory that holds the checkpoint a defender
-    /// showed for the stage your run first differs at, in a
-    /// `checkpoint_list.json`, and its input list. Raster's checks are given
-    /// it in place of a replay of the stage.
-    #[arg(long, requires = "submission")]
-    shown: Option<PathBuf>,
 
     /// Run each native stage in a child process of its own, as the previous runner did.
     #[arg(long = "native-stage-subprocess", hide = true)]
@@ -201,20 +197,13 @@ pub(crate) struct ChallengeBuildArgs {
 pub(crate) fn print_challenge_result(result: &ChallengeBuildResult) {
     match &result.outcome {
         // What was found, and the proof, are printed as they are made.
-        ChallengeBuildOutcome::WiringFault {
-            provable,
-            proof_path,
-            ..
-        } => {
+        ChallengeBuildOutcome::WiringFault { proof_path, .. } => {
             println!("no stage is replayed: the claim is void as it is wired");
-            match (provable, proof_path) {
-                (true, Some(_)) => println!(
+            match proof_path {
+                Some(_) => println!(
                     "the proof voids it: `iwebs claim audit --wiring-proof` holds it to the claim"
                 ),
-                (true, None) => println!("`--prove-wiring` makes the proof that voids it"),
-                (false, _) => println!(
-                    "a contract voids it by its own rule: `iwebs claim audit` finds the fault"
-                ),
+                None => println!("`--prove-wiring` makes the proof that voids it"),
             }
         }
         ChallengeBuildOutcome::NoDivergence {
@@ -312,13 +301,6 @@ impl ChallengeBuildArgs {
         )?;
         options.native_output_ids = self.native_output_ids;
         options.prove_wiring = self.prove_wiring;
-        options.shown = match self.shown {
-            Some(shown) => Some(absolute(
-                &std::env::current_dir().context("failed to resolve current directory")?,
-                &shown,
-            )),
-            None => None,
-        };
         Ok(options)
     }
 }
@@ -390,34 +372,42 @@ pub(crate) fn run(command: ChallengeCommand) -> Result<ExitCode> {
                 pins_path: args.pins.map(|path| absolute(&base_dir, &path)),
                 submission_path: absolute(&base_dir, &args.submission),
                 challenge_path,
+                window_proof_path: args.window_proof.map(|path| absolute(&base_dir, &path)),
                 prove: args.prove,
                 out_dir,
             })?;
             match &answer {
-                Answer::Showing { stage } => println!(
-                    "answer: showing. The claim's checkpoint of stage {stage} has the \
-                     challenger's outputs: `iwebs evm dismissal` writes the call that shows it"
-                ),
-                Answer::FaultProof { stage } => println!(
-                    "answer: fault proof. The challenger ran stage {stage}'s program on the \
-                     claim's inputs to another output: `iwebs fault prove` proves its trace false"
-                ),
-                Answer::Linking {
-                    stage,
-                    found,
-                    proof_path,
-                } => {
-                    println!(
-                        "answer: linking proof. The challenger's checkpoint of stage {stage}: \
-                         {found}"
-                    );
+                Answer::PipelineConsistent { proof_path } => {
+                    println!("answer: pipeline consistency defence (`Consistent` over `Pipeline`)");
                     if proof_path.is_none() {
-                        println!("`--prove` makes the proof that dismisses the challenge");
+                        println!("`--prove` makes the `pipeline_defence` proof that dismisses the challenge");
                     }
                 }
-                Answer::Nothing { stage } => println!(
-                    "answer: nothing. The challenger's checkpoint of stage {stage} is linked as \
-                     the pipeline links it, and the claim's own is another"
+                Answer::StageConsistent { stage, proof_path } => {
+                    println!(
+                        "answer: stage {stage} consistency defence (`Consistent` + opened \
+                         checkpoint: the challenger claimed the claim's own output)"
+                    );
+                    if proof_path.is_none() {
+                        println!("`--prove` makes the `pipeline_defence` proof that dismisses the challenge");
+                    }
+                }
+                Answer::StageExecution {
+                    stage,
+                    reason,
+                    proof_path,
+                } => match (reason, proof_path) {
+                    (Some(reason), Some(_)) => {
+                        println!("answer: stage {stage} execution defence (`{reason}`)")
+                    }
+                    _ => println!(
+                        "answer: stage {stage} execution defence. Run `iwebs fault prove` to \
+                             build `fault.receipt`, then re-run `iwebs challenge answer --prove \
+                             --window-proof <fault.receipt>`"
+                    ),
+                },
+                Answer::CannotDefend { reason } => println!(
+                    "answer: cannot defend. The claim itself fails canonical consistency: {reason}"
                 ),
             }
             Ok(ExitCode::SUCCESS)

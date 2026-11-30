@@ -545,12 +545,14 @@ impl PreparedPosting {
     pub fn with_checkpoints(mut self, submitter: &str, list: &CheckpointList) -> Result<Self> {
         let mut hashes = procedure_definition::checkpoint_hashes(list)?.join("\n");
         hashes.push('\n');
+        let packed = CheckpointPackage::from_hex_lines(hashes.as_bytes())
+            .map_err(|fault| anyhow::anyhow!("{fault}"))?;
         let mut replaced = 0;
         for blob in &mut self.blobs {
             blob.submitter = submitter.to_string();
             for entry in &mut blob.entries {
                 if let BlobEntry::Checkpoints(package) = entry {
-                    package.hashes = hashes.clone().into_bytes();
+                    *package = packed.clone();
                     replaced += 1;
                 }
             }
@@ -633,7 +635,9 @@ pub fn claim_blobs(
         .collect::<Result<Vec<_>>>()?;
 
     let mut entries: Vec<BlobEntry> = new_information.into_iter().collect();
-    entries.push(BlobEntry::Checkpoints(CheckpointPackage { hashes }));
+    let package = CheckpointPackage::from_hex_lines(&hashes)
+        .map_err(|fault| anyhow::anyhow!("invalid {CHECKPOINTS_TXT}: {fault}"))?;
+    entries.push(BlobEntry::Checkpoints(package));
     Ok(PreparedPosting {
         blobs: pack(claimer, entries),
         outputs,

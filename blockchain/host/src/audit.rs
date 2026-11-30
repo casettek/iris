@@ -55,32 +55,28 @@ pub struct ClaimAudit {
     pub checkpoints: usize,
     /// The checkpoints whose contents were given, and hash to the claim's.
     pub known: usize,
-    /// The stages whose input list can be read.
-    pub input_lists_read: usize,
     /// The records a contract takes from the check the result stage read.
     pub records_held: usize,
     pub faults: Vec<AuditFault>,
     /// Every fault a contract can be shown of the claim with no replay, each
     /// as the contract call with `expected`: the fault it records (`void`)
-    /// or the error it reverts with (`revert`). For each checkpoint, whether
-    /// its input list can be read; for each input a record is read through,
-    /// whether the check the claim's records name is the one the result
-    /// stage read; and the wiring proof, when one is given.
+    /// or the error it reverts with (`revert`). For each input a record is
+    /// read through, whether the check the claim's records name is the one the
+    /// result stage read; and the wiring proof, when one is given.
     pub calls: Vec<serde_json::Value>,
 }
 
 /// What is wrong with a claim that no replay shows.
 ///
-/// How the claim's stages are wired is Raster's to judge, and its proof is
-/// what voids a claim wired wrongly: `challenge build --prove-wiring` makes
-/// one, and it is asked about here when it is given. Two things a contract
-/// judges itself, of the claim's own checkpoints: that a stage's input list
-/// can be read, and that each record is read from the check the result stage
-/// read. A claim posts the hashes of its checkpoints and not the
-/// checkpoints, so these are asked of the ones that are given and hash to
-/// the claim's. Nothing is run. A fault found here is shown with
-/// `voidClaim`, and the claim is void: there is no challenge to post and
-/// nothing to answer.
+/// How the claim's stages are wired (including canonical `input_manifest.json`
+/// commitments) is Raster's to judge, and its proof is what voids a claim
+/// wired wrongly: `challenge build --prove-wiring` makes one, and it is asked
+/// about here when it is given. One thing a contract judges itself, of the
+/// claim's own checkpoints: that each record is read from the check the result
+/// stage read. A claim posts the hashes of its checkpoints and not the
+/// checkpoints, so this is asked when those checkpoints are given and hash to
+/// the claim's. Nothing is run. A fault found here is shown with `voidClaim`,
+/// and the claim is void: there is no challenge to post and nothing to answer.
 pub fn audit_claim(options: AuditClaimOptions) -> Result<ClaimAudit> {
     use blockchain_evm::{abi_encode, claim_id, shown_fault_token, Shown};
     use blockchain_rules::checks::CheckpointHashes;
@@ -143,7 +139,6 @@ pub fn audit_claim(options: AuditClaimOptions) -> Result<ClaimAudit> {
         known: (0..hashes.len())
             .filter(|index| known(*index).is_some())
             .count(),
-        input_lists_read: 0,
         records_held: 0,
         faults: Vec::new(),
         calls: Vec::new(),
@@ -156,44 +151,6 @@ pub fn audit_claim(options: AuditClaimOptions) -> Result<ClaimAudit> {
         Ok(Some(fault)) => serde_json::json!({ "void": fault.name() }),
         Err(refusal) => serde_json::json!({ "revert": refusal.name() }),
     };
-
-    // Every known stage's input list can be read.
-    for index in 0..hashes.len() {
-        let Some((checkpoint, manifest)) = known(index) else {
-            continue;
-        };
-        let position = index as u32;
-        let path = procedure_definition::checkpoint_opening(&hashes, index)?;
-        let verdict = opened.check_readable(position, checkpoint, &manifest);
-        let mut asked = crate::blockchain::evm::call(
-            "voidClaim",
-            &abi_encode(&shown_fault_token(
-                &claim,
-                &Shown::UnreadableInputs {
-                    stage: position,
-                    checkpoint,
-                    path: &path,
-                    input_manifest: &manifest,
-                },
-            )?),
-        );
-        asked["checkpoint"] = serde_json::json!(position);
-        asked["stage"] = serde_json::json!(checkpoint.stage);
-        asked["input"] = serde_json::Value::Null;
-        asked["expected"] = expected(&verdict);
-        match verdict {
-            Ok(None) => audit.input_lists_read += 1,
-            Ok(Some(fault)) => audit.faults.push(AuditFault {
-                call: audit.calls.len(),
-                checkpoint: position,
-                stage: checkpoint.stage.clone(),
-                input: None,
-                fault: fault.name().to_string(),
-            }),
-            Err(_) => {}
-        }
-        audit.calls.push(asked);
-    }
 
     // Each record is read from the check the result stage read.
     let stated = submission
@@ -257,8 +214,9 @@ pub fn audit_claim(options: AuditClaimOptions) -> Result<ClaimAudit> {
             &proof.decoded,
         );
         let (checkpoint, input) = match &proof.decoded.fault {
-            PipelineFaultKind::Identity { stage } => (*stage, None),
-            PipelineFaultKind::Input { stage, parameter } => (*stage, Some(parameter.clone())),
+            PipelineFaultKind::Identity { stage } | PipelineFaultKind::Input { stage } => {
+                (*stage, None)
+            }
             PipelineFaultKind::Layout { .. } | PipelineFaultKind::Result => (0, None),
         };
         let stage = list

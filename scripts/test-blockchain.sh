@@ -294,23 +294,22 @@ challenge_posted() {
     printf '%s' "$challenge" > "$out/$name.challenge"
 }
 
-# dismissed <log> <specification> <claim submission> <challenge> [receipt]:
-# the contract takes the dismissal, as IWEBS expects it to.
-dismissed() {
-    "$iwebs" test devstack submit dismissal --specification "$2" \
-        --submission "$3" --challenge "$4" ${5:+--receipt "$5"} | tee "$1"
+# defended <log> <specification> <claim submission> <challenge> <receipt>:
+# the contract takes the `pipeline_defence` proof, as IWEBS expects it to.
+defended() {
+    "$iwebs" test devstack submit defence --specification "$2" \
+        --submission "$3" --challenge "$4" --receipt "$5" | tee "$1"
     expect "$1" '"accepted": true'
     expect "$1" '"expected_rejection": null'
 }
 
 # wired_lie <name> <source claim> <specification> <stage> <corrupt arguments>:
-# a claim with a stage linked otherwise than the pipeline links it, which
-# states the output honest execution gives. The contract takes it, and nothing
-# it judges itself is wrong with it. A challenger challenges the stage. The
-# claim's defender shows the claim's own checkpoint, which has the
-# challenger's outputs, and that dismisses the challenge. Raster's checks
-# fault the checkpoint shown, their proof is made and wrapped, and the
-# contract voids the claim on it.
+# a claim with a stage linked otherwise than the pipeline links it (wrong
+# program, wrong input, wrong arrangement, or non-canonical input manifest).
+# The contract takes the claim on arrival. A challenger challenges the stage
+# in one round (`submitChallenge`). Because the claim fails canonical
+# consistency at that stage, no `pipeline_defence` proof exists and the
+# challenge stands unrefuted.
 wired_lie() (
     set -euo pipefail
     local name=$1 claim specification=$3 stage=$4
@@ -323,31 +322,10 @@ wired_lie() (
     challenged "$name" "$specification" "$stage" no
     local challenge
     challenge=$(cat "$out/$name.challenge")
-    # The defender, in the directory the lying claim was written in.
     cd "$out/$name-challenge"
     "$iwebs" challenge answer --specification "$specification" \
         --submission "$out/$name-lie/claim_submission.json" --challenge "$challenge" | tee answer.log
-    expect answer.log "answer: showing"
-    dismissed dismissal.json "$specification" "$out/$name-lie/claim_submission.json" "$challenge"
-    # The challenger again, with the checkpoint that was shown.
-    mkdir -p "$out/$name-shown"
-    cd "$out/$name-shown"
-    "$iwebs" challenge build --specification "$specification" \
-        --submission "$out/$name/claim_submission.json" --shown "$out/$name-lie" --prove-wiring > build.log 2>&1 || {
-        tail -5 build.log >&2
-        exit 1
-    }
-    grep '^wiring' build.log
-    expect build.log "wiring fault at checkpoint"
-    expect build.log "no stage is replayed"
-    local proof
-    proof=$(sed -n 's/^wiring proof: \(.*\) ([0-9.]*s)$/\1/p' build.log | tail -1)
-    [ -f "$proof" ] || {
-        echo "no wiring proof was written" >&2
-        tail -5 build.log >&2
-        exit 1
-    }
-    audited "$out/$name" "$specification" Wiring "$proof" "$out/$name-lie"
+    expect answer.log "answer: cannot defend"
 )
 
 # header_lie <name> <source claim> <specification> <corrupt arguments>: a
@@ -383,87 +361,35 @@ header_lie() (
     audited "$out/$name" "$specification" Wiring "$proof"
 )
 
-# false_challenge <name> <claim> <specification> <stage> <commitment> <answer>
-#                 [lying claim's directory]: an honest claim challenged
-# falsely, and the challenge dismissed. With a lying claim's directory the
-# challenge gives that claim's checkpoint of the stage, which is linked
-# wrongly: the defender proves it with Raster's check program, and the
-# contract dismisses the challenge on the proof. Without one it gives the
-# claim's own checkpoint under another label, and the claim's checkpoint
-# shown dismisses it.
+# false_challenge <name> <claim> <specification> <stage> <commitment>:
+# an honest claim challenged by a malicious challenger who claims the claim's
+# own honest output for `stage`. The defender proves canonical consistency for
+# the stage (`pipeline_defence`) and opens the checkpoint in one call
+# (`defendChallenge`), dismissing the challenge once.
 false_challenge() (
     set -euo pipefail
-    local name=$1 claim specification=$3 stage=$4 commitment=$5 answer=$6 from=${7:-}
+    local name=$1 claim specification=$3 stage=$4 commitment=$5
     claim=$(cat "$out/$2.submission")
     mkdir -p "$out/$name"
     cd "$out/$name"
-    "$iwebs" test lying-challenge --submission "$claim" --stage "$stage" ${from:+--from-claim "$from"} \
+    "$iwebs" test lying-challenge --submission "$claim" --stage "$stage" \
         --commitment "$(cat "$commitment")" --challenger "$(address "$name challenger")" \
         --out "$out/$name/challenge_submission.json"
-    if [ -n "$from" ]; then
-        "$iwebs" test devstack submit challenge \
-            --submission "$claim" --challenge "$out/$name/challenge_submission.json" | tee challenge.json
-        expect challenge.json '"accepted": true'
-    else
-        # IWEBS and the contract on the challenge and on changed copies of
-        # it, among them one that gives the claim's own checkpoint, which
-        # only a directory with the claim's checkpoints can make.
-        "$iwebs" test devstack replay challenge --specification "$specification" \
-            --submission "$claim" --challenge "$out/$name/challenge_submission.json"
-    fi
+    "$iwebs" test devstack replay challenge --specification "$specification" \
+        --submission "$claim" --challenge "$out/$name/challenge_submission.json"
     "$iwebs" challenge answer --specification "$specification" --submission "$claim" \
         --challenge "$out/$name/challenge_submission.json" --prove --out "$out/$name/answer" | tee answer.log
-    expect answer.log "answer: $answer"
-    local proof="$out/$name/answer/linking_proof.bin"
-    if [ -n "$from" ]; then
-        [ -f "$proof" ] || {
-            echo "no linking proof was written" >&2
-            exit 1
-        }
-        dismissed dismissal.json "$specification" "$claim" "$out/$name/challenge_submission.json" "$proof"
-    else
-        dismissed dismissal.json "$specification" "$claim" "$out/$name/challenge_submission.json"
-    fi
-    # A challenge is dismissed once.
-    "$iwebs" test devstack submit dismissal --specification "$specification" --submission "$claim" \
-        --challenge "$out/$name/challenge_submission.json" ${from:+--receipt "$proof"} > again.json || true
-    expect again.json "AlreadyDismissed"
-)
-
-# unreadable_lie <name> <source claim> <specification> <stage>: a claim with
-# an input list nobody can read, which states the output honest execution
-# gives. The contract takes it. A challenger challenges the stage, and the
-# claim's defender shows its checkpoint, which dismisses the challenge.
-# Raster's checks cannot read the list of the checkpoint shown, so there is
-# no proof to make, and the contract voids the claim by its own rule.
-unreadable_lie() (
-    set -euo pipefail
-    local name=$1 claim specification=$3 stage=$4
-    claim=$(cat "$out/$2.submission")
-    "$iwebs" test corrupt-claim --submission "$claim" --claimer "$(address "$name")" --output "$out/$name-lie" \
-        --stage "$stage" --fault unreadable
-    submitted "$out/$name-lie/claim_submission.json" "$specification"
-    "$iwebs" claim fetch --submission "$out/$name-lie/claim_submission.json" --specification "$specification" --out "$out/$name"
-    challenged "$name" "$specification" "$stage" no
-    local challenge
-    challenge=$(cat "$out/$name.challenge")
-    cd "$out/$name-challenge"
-    "$iwebs" challenge answer --specification "$specification" \
-        --submission "$out/$name-lie/claim_submission.json" --challenge "$challenge" | tee answer.log
-    expect answer.log "answer: showing"
-    dismissed dismissal.json "$specification" "$out/$name-lie/claim_submission.json" "$challenge"
-    mkdir -p "$out/$name-shown"
-    cd "$out/$name-shown"
-    "$iwebs" challenge build --specification "$specification" \
-        --submission "$out/$name/claim_submission.json" --shown "$out/$name-lie" --prove-wiring > build.log 2>&1 || {
-        tail -5 build.log >&2
+    expect answer.log "answer: stage"
+    local proof="$out/$name/answer/defence_proof.bin"
+    [ -f "$proof" ] || {
+        echo "no defence proof was written" >&2
         exit 1
     }
-    grep '^wiring' build.log
-    expect build.log "cannot be read"
-    expect build.log "no stage is replayed"
-    absent build.log "wiring proof:"
-    audited "$out/$name" "$specification" UnreadableInputs "" "$out/$name-lie"
+    defended defence.json "$specification" "$claim" "$out/$name/challenge_submission.json" "$proof"
+    # A challenge is dismissed once.
+    "$iwebs" test devstack submit defence --specification "$specification" --submission "$claim" \
+        --challenge "$out/$name/challenge_submission.json" --receipt "$proof" > again.json || true
+    expect again.json "AlreadyDismissed"
 )
 
 # read_check_lie <name> <source claim> <specification>: a part of the output
@@ -561,21 +487,15 @@ step blockchain-wired-layer "another layer's weights: challenged, shown, and voi
 step blockchain-wired-stages "a stage left out: voided by Raster's proof of its header" \
     header_lie wired-stages honest "$small_specification" --stage range_p1_l2 --fault stages
 
-# The honest claim, challenged falsely in the two ways no fault proof
-# answers. The trace is the one the challenger of the lying claim posted for
-# the same stage.
-step blockchain-false-linked "honest claim, a wrongly linked checkpoint given: dismissed by Raster's proof" \
-    false_challenge false-linked honest "$small_specification" range_p1_l2 "$out/wired-layer.commitment" \
-    "linking proof" "$out/wired-layer-lie"
-step blockchain-false-relabelled "honest claim, its own checkpoint relabelled: dismissed by showing it" \
-    false_challenge false-relabelled honest "$small_specification" range_p1_l2 "$out/wired-layer.commitment" \
-    "showing"
+# An honest claim challenged falsely by a challenger claiming the honest output:
+# dismissed in one call by `defendChallenge` (`Consistent` + opened checkpoint).
+step blockchain-false-same-output "honest claim, same output challenged: dismissed by pipeline_defence" \
+    false_challenge false-same-output honest "$small_specification" range_p1_l2 "$out/wired-layer.commitment"
 
-# The two rules a contract judges itself, of a checkpoint that is known:
-# Raster's proofs begin from reading a stage's input list, and the last stage
-# is too short to replay.
-step blockchain-unreadable "input list nobody can read: challenged, shown, and voided by the contract's rule" \
-    unreadable_lie unreadable honest "$small_specification" $stage
+# Non-canonical / unreadable input list fails canonical consistency (no defence
+# exists), and `NotTheReadCheck` stays checked on-chain for the short result stage.
+step blockchain-unreadable "non-canonical input list: challenged, indefensible" \
+    wired_lie unreadable honest "$small_specification" $stage --fault unreadable
 step blockchain-read-check "part of the output read from an earlier check: voided by the contract's rule" \
     read_check_lie read-check honest "$small_specification"
 

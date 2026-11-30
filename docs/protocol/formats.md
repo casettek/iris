@@ -25,8 +25,8 @@ stops and says which it wants, with one exception noted below.
 | Run record | `record.json` in the directory `iwebs run --record` writes | 1 | `RUN_RECORD_VERSION` | Records written before cannot be checked: the run is made and recorded again. |
 | Generation procedure | `procedure.json` in the record of a generation, and what a generation procedure's id is a hash over | 1 | `GENERATION_PROCEDURE_VERSION` | Every generation procedure has a new id. It goes up too when the logic that finds an output changes. |
 | Claim submission | `claim_submission.json`, and what `submitClaim` takes | 9 | `CLAIM_SUBMISSION_VERSION` | The contracts' decoding, and iris-backend where it reads the file. |
-| Challenge submission | `challenge_submission.json`, and what `submitChallenge` takes | 3 | `CHALLENGE_SUBMISSION_VERSION` | The contracts' decoding, and iris-backend where it reads the file. |
-| Posted blob | Every blob on the data-availability layer | 5 | `BLOB_MAGIC` | Blobs posted before cannot be read: `iris/blob/v5`. |
+| Challenge submission | `challenge_submission.json`, and what `submitChallenge` takes | 4 | `CHALLENGE_SUBMISSION_VERSION` | The contracts' decoding, and iris-backend where it reads the file. |
+| Posted blob | Every blob on the data-availability layer | 6 | `BLOB_MAGIC` | Blobs posted before cannot be read: `iris/blob/v6`. |
 
 ## Hash tags
 
@@ -46,7 +46,7 @@ same bytes, so a tag that both sides compute changes in both.
 | `iris/token/v1`, `iris/token-prefix/v1` | The transcript's tokens, one at a time | The stages |
 | `iris/stub-celestia-blob/v1` | A blob's commitment on the stand-in layer | Nothing else: the real layer has its own |
 | `raster/trace-commitment/v2` | A trace commitment's header. Raster's, not IWEBS's | The contracts |
-| `raster/pipeline/checkpoint/v1` | One checkpoint, as a leaf of a claim's checkpoint list. Raster's | The contracts |
+| `raster/pipeline/checkpoint/v2` | One checkpoint (excluding display name), as a leaf of a claim's checkpoint list. Raster's | The contracts |
 | `raster/pipeline/input/v1` | One value of a run input, as a leaf under that input's root. Raster's | The contracts |
 
 ## Not versioned

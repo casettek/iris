@@ -1,20 +1,13 @@
-//! Whether a stage challenge is one to post or to take.
-//!
-//! A challenge is admitted on its own bytes, before anyone answers it: it is
-//! about a stage of the commitment it names, it states the output that
-//! stage's checkpoint holds, and its trace commitment has the shape the
-//! protocol fixes for a trace of its length. The first two are
-//! [`blockchain_rules::checks::stage_dispute::admit`]. The shape is Raster's:
-//! the window size and the packing its prover proves a window under.
+//! Whether a stage challenge's trace header is in the protocol's canonical
+//! shape for its length.
 
-use blockchain_rules::checks::stage_dispute::{admit, AdmittedChallenge, StageChallenge};
+use raster_core::transition::TraceCommitmentHeader;
 use raster_prover::challenge::protocol_window_size;
 use raster_prover::trace::FaultProofConfig;
 
-/// Admit a stage challenge, or say why it is refused.
-pub fn verify_challenge(challenge: &StageChallenge) -> Result<AdmittedChallenge, String> {
-    let admitted = admit(challenge).map_err(|refusal| refusal.to_string())?;
-    let header = &challenge.trace_commitment_header;
+/// Check that `header` uses the protocol window size and canonical bits per
+/// item for its trace length.
+pub fn verify_trace_header(header: &TraceCommitmentHeader) -> Result<(), String> {
     let required = usize::try_from(header.fingerprint_len)
         .ok()
         .and_then(protocol_window_size)
@@ -40,5 +33,5 @@ pub fn verify_challenge(challenge: &StageChallenge) -> Result<AdmittedChallenge,
             canonical.bits_per_item, header.bits_packer.0
         ));
     }
-    Ok(admitted)
+    Ok(())
 }
